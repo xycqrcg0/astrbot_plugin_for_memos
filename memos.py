@@ -1,10 +1,10 @@
-import logging
 import threading
-from config.loader import ConfigManager
-import httpx
-from typing import Optional, List
-from pydantic import BaseModel, Field, ConfigDict
 from datetime import datetime
+from typing import Any, List, Optional
+
+import httpx
+from config.loader import ConfigManager
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AIMemosResponse(BaseModel):
@@ -64,6 +64,7 @@ class MemosManager:
     _pool: dict[str, "MemosManager"] = {}
     _lock = threading.Lock()
     _config_manager = ConfigManager()
+    _request_timeout = httpx.Timeout(15.0, connect=5.0)
 
     def __new__(cls, token: str, *args, **kwargs):
         with cls._lock:
@@ -79,9 +80,32 @@ class MemosManager:
         self.client = httpx.Client(
             base_url=self._config_manager.get_config().memos.base_url,
             headers={"Authorization": f"Bearer {self.token}"},
+            timeout=self._request_timeout,
         )
         self._initialized = True
-        self.logger = logging.getLogger(__name__)
+
+    def close(self) -> None:
+        self.client.close()
+
+    def _raise_for_response(self, response: httpx.Response, action: str) -> None:
+        if response.is_success:
+            return
+        snippet = (response.text or "")[:500]
+        raise RuntimeError(
+            f"{action} failed: status={response.status_code}, body={snippet}"
+        )
+
+    def _parse_memo_response(self, response: httpx.Response, action: str) -> Memo:
+        self._raise_for_response(response, action)
+        try:
+            payload: dict[str, Any] = response.json()
+        except ValueError as exc:
+            raise ValueError(f"{action} failed: invalid JSON response") from exc
+
+        res = Memo.model_validate(payload)
+        if res.name is None:
+            raise ValueError(f"{action} failed: missing 'name' field in response")
+        return res
 
     def create_memo(
         self,
@@ -116,16 +140,7 @@ class MemosManager:
             **kwargs,
         ).model_dump(exclude_none=True)
         response = self.client.post("/memos", json=memo_data)
-        if response.status_code != 200:
-            self.logger.error(
-                f"Failed to create memo: {response.status_code} {response.text}"
-            )
-            response.raise_for_status()
-        res = Memo.model_validate(response.json())
-        self.logger.info(f"Create memo response: {response.text}")
-        if res.name is None:
-            self.logger.error(f"Invalid response data: {response.text}")
-            raise ValueError("Invalid response data: missing 'name' field")
+        res = self._parse_memo_response(response, "create memo")
         return res
 
     def commit_memo(
@@ -137,7 +152,7 @@ class MemosManager:
         tags: Optional[List[str]] = None,
         attachments: Optional[List[dict]] = None,
         **kwargs,  # 其他可选字段
-    ):
+    ) -> Memo:
         """
         提交评论 memo，在response没有name字段时会抛出异常
 
@@ -163,18 +178,9 @@ class MemosManager:
             **kwargs,
         ).model_dump(exclude_none=True)
         response = self.client.post(f"/{memo_name}/comments", json=memo_data)
-        if response.status_code != 200:
-            self.logger.error(
-                f"Failed to commit memo: {response.status_code} {response.text}"
-            )
-            response.raise_for_status()
-        res = Memo.model_validate(response.json())
-        if res.name is None:
-            self.logger.error(f"Invalid response data: {response.text}")
-            raise ValueError("Invalid response data: missing 'name' field")
-        return res
+        return self._parse_memo_response(response, "commit memo")
 
-    def del_memo(self, memo_name: str, force: bool = False):
+    def del_memo(self, memo_name: str, force: bool = False) -> None:
         """
         删除 memo
 
@@ -184,13 +190,9 @@ class MemosManager:
         """
 
         response = self.client.delete(f"/{memo_name}?force={str(force).lower()}")
-        if response.status_code != 200:
-            self.logger.error(
-                f"Failed to delete memo: {response.status_code} {response.text}"
-            )
-            response.raise_for_status()
+        self._raise_for_response(response, "delete memo")
 
-    def add_reaction(self, memo_name: str, reaction_type: str):
+    def add_reaction(self, memo_name: str, reaction_type: str) -> None:
         """
         为 memo 添加 reaction
 
@@ -211,13 +213,9 @@ class MemosManager:
             f"/{memo_name}/reactions",
             json=reaction,
         )
-        if response.status_code != 200:
-            self.logger.error(
-                f"Failed to add reaction: {response.status_code} {response.text}"
-            )
-            response.raise_for_status()
+        self._raise_for_response(response, "add reaction")
 
-    def del_reaction(self, reaction: str):
+    def del_reaction(self, reaction: str) -> None:
         """
         删除 memo 的 reaction
 
@@ -228,10 +226,42 @@ class MemosManager:
         response = self.client.delete(
             f"/reactions/{reaction}",
         )
-        if response.status_code != 200:
-            self.logger.error(
-                f"Failed to delete reaction: {response.status_code} {response.text}"
-            )
-            response.raise_for_status()
+        self._raise_for_response(response, "delete reaction")
 
+    def commit_attachment(
+        self,
+        filename: str,
+        mime_type: str,
+        content: str,
+        externalLink: Optional[str] = None,
+        memo_name: Optional[str] = None,
+        **kwargs,
+    ) -> None:
+        """
+        上传附件
 
+        Args:
+            filename: 附件文件名
+            mime_type: 附件类型 (MIME type)
+            content: 附件内容, base64编码(神秘)
+            externalLink: 外部链接
+            memo_name: memo id (memos/xxx)
+        """
+
+        if not mime_type:
+            mime_type = kwargs.pop("type", None)
+        if not isinstance(mime_type, str) or not mime_type.strip():
+            raise ValueError("commit attachment failed: missing MIME type")
+
+        attachment_data = {
+            "filename": filename,
+            "type": mime_type,
+            "content": content,
+            "memo": memo_name,
+            "externalLink": externalLink,
+        }
+        response = self.client.post(
+            f"/attachments",
+            json=attachment_data,
+        )
+        self._raise_for_response(response, "commit attachment")

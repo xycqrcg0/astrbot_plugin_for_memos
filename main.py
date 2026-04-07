@@ -40,6 +40,26 @@ class MyPlugin(Star):
     def _normalize_key(self, message_str: str | None) -> str:
         return (message_str or "").strip()
 
+    def _inject_image_markdown(self, message_str: str, image_urls: list[str]) -> str:
+        if not image_urls:
+            return message_str
+
+        if not message_str:
+            return "\n".join(f"![]({url})" for url in image_urls)
+
+        result = message_str
+        used = 0
+        for url in image_urls:
+            if "[图片]" not in result:
+                break
+            result = result.replace("[图片]", f"![]({url})", 1)
+            used += 1
+
+        if used < len(image_urls):
+            remaining = "\n".join(f"![]({url})" for url in image_urls[used:])
+            result = f"{result}\n{remaining}" if result else remaining
+        return result
+
     def _evict_if_needed(self) -> None:
         while len(self.memo_map) > self.memo_map_size:
             self.memo_map.popitem(last=False)
@@ -56,6 +76,7 @@ class MyPlugin(Star):
         self,
         message_str: str,
         comment: str,
+        new_key: str,
     ) -> bool:
         key = self._normalize_key(message_str)
         if not key or key not in self.memo_map:
@@ -64,8 +85,7 @@ class MyPlugin(Star):
         record = self.memo_map[key]
         record.append(comment)
 
-        # 新追加的 comment 作为新 key
-        new_key = self._normalize_key(comment)
+        # 新追加的 comment 作为新 key, 传入的new_key是未替换过的message_str
         if new_key and new_key != key:
             self.memo_map.pop(key)
             self.memo_map[new_key] = record
@@ -87,10 +107,16 @@ class MyPlugin(Star):
             return
 
         message_str = self._normalize_key(event.message_str)
-        uploaded_image_urls = await self.rich_content_builder.upload_images(event)
+        try:
+            uploaded_image_urls = await self.rich_content_builder.upload_images(event)
+        except Exception as exc:
+            yield event.plain_result(f"图片上传失败：{exc}")
+            return
+
         if not message_str and not uploaded_image_urls:
             yield event.plain_result("空白memos")
             return
+        content_for_memo = self._inject_image_markdown(message_str, uploaded_image_urls)
 
         # 获取引用
         reply = next(
@@ -101,24 +127,36 @@ class MyPlugin(Star):
             # 仅当引用文本命中最近缓存的 memo 时，才作为评论处理
             if quoted_text and quoted_text in self.memo_map:
                 target_memo_id = self.memo_map[quoted_text][0]
-                comment_memo = self.user_memos_manager.commit_memo(
-                    memo_name=target_memo_id,
-                    content=message_str,
-                )
+                try:
+                    comment_memo = self.user_memos_manager.commit_memo(
+                        memo_name=target_memo_id,
+                        content=content_for_memo,
+                    )
+                except Exception as exc:
+                    yield event.plain_result(f"评论创建失败：{exc}")
+                    return
                 self._append_comment_record(
                     quoted_text,
                     comment_memo.content,
+                    message_str,
                 )
                 # TODO bot comment
                 yield event.plain_result(f"xxx")
                 return
 
-        created_memo = self.user_memos_manager.create_memo(content=message_str)
+        try:
+            created_memo = self.user_memos_manager.create_memo(content=content_for_memo)
+        except Exception as exc:
+            yield event.plain_result(f"memo 创建失败：{exc}")
+            return
+
         if not created_memo.name:
             yield event.plain_result("memo 创建失败：返回结果缺少 id")
             return
+
+        record_key = message_str
         self._set_memo_record(
-            message_str=message_str,
+            message_str=record_key,
             memos_id=created_memo.name,
             memos=created_memo.content,
         )

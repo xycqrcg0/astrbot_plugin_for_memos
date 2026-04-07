@@ -1,15 +1,18 @@
 import base64
+import binascii
 import mimetypes
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-import uuid
 
 import boto3
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
+
+import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
-import astrbot.api.message_components as Comp
 
 
 class MemoRichContentBuilder:
@@ -18,25 +21,30 @@ class MemoRichContentBuilder:
 
     def _parse_storage(self) -> dict[str, str] | None:
         if not isinstance(self.storage, dict):
+            logger.warning("Storage config must be an object")
             return None
 
         endpoint = str(self.storage.get("endpoint", "")).strip()
         access_key = str(self.storage.get("access_key", "")).strip()
         secret_key = str(self.storage.get("secret_key", "")).strip()
         bucket = str(self.storage.get("bucket", "")).strip()
-        key_prefix = str(
-            self.storage.get("key_prefix")
-            or self.storage.get("prefix")
-            or self.storage.get("path")
-            or self.storage.get("key")
-            or ""
-        ).strip("/")
+        key_prefix = str(self.storage.get("key_prefix") or "").strip("/")
         region = str(self.storage.get("region", "")).strip() or "auto"
         public_base_url = str(self.storage.get("public_base_url", "")).strip()
 
-        if not endpoint or not access_key or not secret_key or not bucket:
+        missing_fields = [
+            name
+            for name, value in {
+                "endpoint": endpoint,
+                "access_key": access_key,
+                "secret_key": secret_key,
+                "bucket": bucket,
+            }.items()
+            if not value
+        ]
+        if missing_fields:
             logger.warning(
-                "Storage config requires endpoint, access_key, secret_key, bucket"
+                f"Storage config missing required fields: {', '.join(missing_fields)}"
             )
             return None
 
@@ -72,7 +80,11 @@ class MemoRichContentBuilder:
 
         if source.startswith("base64://"):
             payload = source.removeprefix("base64://")
-            return base64.b64decode(payload), ".jpg", "image/jpeg"
+            try:
+                image_bytes = base64.b64decode(payload)
+            except binascii.Error as exc:
+                raise ValueError("Invalid base64 image payload") from exc
+            return image_bytes, ".jpg", "image/jpeg"
 
         if source.startswith("http://") or source.startswith("https://"):
             async with httpx.AsyncClient(timeout=20.0) as client:
@@ -85,9 +97,12 @@ class MemoRichContentBuilder:
             return response.content, ext, content_type
 
         file_path = await image.convert_to_file_path()
-        suffix = Path(file_path).suffix.lower() or ".jpg"
-        content_type = mimetypes.guess_type(file_path)[0] or "image/jpeg"
-        return Path(file_path).read_bytes(), suffix, content_type
+        try:
+            suffix = Path(file_path).suffix.lower() or ".jpg"
+            content_type = mimetypes.guess_type(file_path)[0] or "image/jpeg"
+            return Path(file_path).read_bytes(), suffix, content_type
+        except OSError as exc:
+            raise ValueError(f"Failed to read local image file: {file_path}") from exc
 
     @staticmethod
     def _extract_images(event: AstrMessageEvent) -> list[Comp.Image]:
@@ -115,14 +130,22 @@ class MemoRichContentBuilder:
         region = storage["region"]
         public_base_url = storage["public_base_url"]
 
-        s3 = boto3.client(
-            service_name="s3",
-            endpoint_url=endpoint_url,
-            aws_access_key_id=access_key_id,
-            aws_secret_access_key=secret_access_key,
-            region_name=region,
-        )
-        s3.put_object(Bucket=bucket, Key=key, Body=payload, ContentType=content_type)
+        try:
+            s3 = boto3.client(
+                service_name="s3",
+                endpoint_url=endpoint_url,
+                aws_access_key_id=access_key_id,
+                aws_secret_access_key=secret_access_key,
+                region_name=region,
+            )
+            s3.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=payload,
+                ContentType=content_type,
+            )
+        except (ClientError, BotoCoreError) as exc:
+            raise RuntimeError(f"Failed to upload object to R2, key={key}") from exc
 
         if public_base_url:
             return f"{public_base_url.rstrip('/')}/{key}"
@@ -140,13 +163,25 @@ class MemoRichContentBuilder:
             return urls
 
         key_prefix = storage["key_prefix"]
-        for image in images:
+        for index, image in enumerate(images, start=1):
             try:
                 payload, ext, content_type = await self._read_image_bytes(image)
                 key = self._build_r2_key(key_prefix, ext)
                 url = self._upload_to_r2(storage, key, payload, content_type)
                 urls.append(url)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Failed to upload image to object storage: {exc}")
+            except ValueError as exc:
+                image_source = image.url or image.file or image.path or "<empty>"
+                logger.warning(
+                    f"Skip image #{index}, invalid image data from {image_source}: {exc}"
+                )
+            except httpx.HTTPError as exc:
+                image_source = image.url or image.file or image.path or "<empty>"
+                logger.warning(
+                    f"Skip image #{index}, failed to download from {image_source}: {exc}"
+                )
+            except RuntimeError as exc:
+                logger.warning(f"Skip image #{index}, R2 upload failed: {exc}")
+            except Exception as exc:
+                logger.warning(f"Skip image #{index}, unexpected error: {exc}")
 
         return urls
