@@ -1,6 +1,6 @@
 import threading
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any
 
 import httpx
 from config.loader import ConfigManager
@@ -10,22 +10,22 @@ from pydantic import BaseModel, ConfigDict, Field
 class AIMemosResponse(BaseModel):
     """AI生成的 Memo 回复格式"""
 
-    content: Optional[str] = None
-    reaction: Optional[str] = None  # (👍👎❤️🎉😄😕😢😡👀🤡等)
+    content: str | None = None
+    reaction: str | None = None  # (👍👎❤️🎉😄😕😢😡👀🤡等)
 
 
 class MemoReaction(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
-    name: Optional[str] = None
+    name: str | None = None
     reaction_type: str = Field(
         ..., validation_alias="reactionType", serialization_alias="reactionType"
     )
     content_id: str = Field(
         ..., validation_alias="contentId", serialization_alias="contentId"
     )
-    creator: Optional[str] = None
-    create_time: Optional[str] = Field(
+    creator: str | None = None
+    create_time: str | None = Field(
         default=None, validation_alias="createTime", serialization_alias="createTime"
     )
 
@@ -38,20 +38,20 @@ class Memo(BaseModel):
     content: str
     state: str = "STATE_UNSPECIFIED"  # "STATE_UNSPECIFIED" | "NORMAL" | "ARCHIVED"
     visibility: str = "PRIVATE"  # PRIVATE, PROTECTED, PUBLIC
-    tags: Optional[List[str]] = None
-    attachments: Optional[List[dict]] = None
+    tags: list[str] | None = None
+    attachments: list[dict] | None = None
 
-    name: Optional[str] = None  # the user defined id or uuid
-    creator: Optional[str] = None
-    created_time: Optional[datetime] = Field(
+    name: str | None = None  # the user defined id or uuid
+    creator: str | None = None
+    created_time: datetime | None = Field(
         default=None, validation_alias="createdTime", serialization_alias="createdTime"
     )
-    updated_time: Optional[datetime] = Field(
+    updated_time: datetime | None = Field(
         default=None, validation_alias="updatedTime", serialization_alias="updatedTime"
     )
-    relations: Optional[list[dict]] = None
-    reactions: Optional[list[MemoReaction]] = None
-    parent: Optional[str] = None
+    relations: list[dict] | None = None
+    reactions: list[MemoReaction] | None = None
+    parent: str | None = None
     # ...
 
 
@@ -69,7 +69,7 @@ class MemosManager:
     def __new__(cls, token: str, *args, **kwargs):
         with cls._lock:
             if token not in cls._pool:
-                instance = super(MemosManager, cls).__new__(cls)
+                instance = super().__new__(cls)
                 cls._pool[token] = instance
             return cls._pool[token]
 
@@ -112,8 +112,8 @@ class MemosManager:
         content: str,
         state: str = "STATE_UNSPECIFIED",
         visibility: str = "PRIVATE",
-        tags: Optional[List[str]] = None,
-        attachments: Optional[List[dict]] = None,
+        tags: list[str] | None = None,
+        attachments: list[dict] | None = None,
         **kwargs,  # 其他可选字段
     ) -> Memo:
         """
@@ -149,8 +149,8 @@ class MemosManager:
         content: str,
         state: str = "STATE_UNSPECIFIED",
         visibility: str = "PRIVATE",
-        tags: Optional[List[str]] = None,
-        attachments: Optional[List[dict]] = None,
+        tags: list[str] | None = None,
+        attachments: list[dict] | None = None,
         **kwargs,  # 其他可选字段
     ) -> Memo:
         """
@@ -233,8 +233,8 @@ class MemosManager:
         filename: str,
         mime_type: str,
         content: str,
-        externalLink: Optional[str] = None,
-        memo_name: Optional[str] = None,
+        externalLink: str | None = None,
+        memo_name: str | None = None,
         **kwargs,
     ) -> None:
         """
@@ -261,7 +261,7 @@ class MemosManager:
             "externalLink": externalLink,
         }
         response = self.client.post(
-            f"/attachments",
+            "/attachments",
             json=attachment_data,
         )
         self._raise_for_response(response, "commit attachment")

@@ -1,5 +1,8 @@
 from collections import OrderedDict
+import mimetypes
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
@@ -60,6 +63,45 @@ class MyPlugin(Star):
             result = f"{result}\n{remaining}" if result else remaining
         return result
 
+    def _extract_images(self, event: AstrMessageEvent) -> list[Comp.Image]:
+        return [c for c in event.get_messages() if isinstance(c, Comp.Image)]
+
+    def _has_valid_storage_config(self) -> bool:
+        storage = self.config.get("storage")
+        if not isinstance(storage, dict):
+            return False
+        required = ("endpoint", "access_key", "secret_key", "bucket")
+        return all(str(storage.get(key, "")).strip() for key in required)
+
+    @staticmethod
+    def _guess_image_ext(image: Comp.Image) -> str:
+        source = (image.url or image.file or image.path or "").strip()
+        if source.startswith("base64://"):
+            return ".jpg"
+        path = urlparse(source).path or source
+        suffix = Path(path).suffix.lower()
+        return suffix if suffix else ".jpg"
+
+    async def _upload_image_attachments(
+        self, images: list[Comp.Image], memo_name: str | None
+    ) -> tuple[int, int]:
+        success = 0
+        failed = 0
+        for idx, image in enumerate(images, start=1):
+            try:
+                ext = self._guess_image_ext(image)
+                mime_type = mimetypes.types_map.get(ext, "image/jpeg")
+                self.user_memos_manager.commit_attachment(
+                    filename=f"image_{idx}{ext}",
+                    mime_type=mime_type,
+                    content=await image.convert_to_base64(),
+                    memo_name=memo_name,
+                )
+                success += 1
+            except Exception:
+                failed += 1
+        return success, failed
+
     def _evict_if_needed(self) -> None:
         while len(self.memo_map) > self.memo_map_size:
             self.memo_map.popitem(last=False)
@@ -107,16 +149,28 @@ class MyPlugin(Star):
             return
 
         message_str = self._normalize_key(event.message_str)
-        try:
-            uploaded_image_urls = await self.rich_content_builder.upload_images(event)
-        except Exception as exc:
-            yield event.plain_result(f"图片上传失败：{exc}")
-            return
+        images = self._extract_images(event)
+        use_storage = self._has_valid_storage_config()
 
-        if not message_str and not uploaded_image_urls:
+        uploaded_image_urls: list[str] = []
+        if use_storage:
+            try:
+                uploaded_image_urls = await self.rich_content_builder.upload_images(
+                    event
+                )
+            except Exception as exc:
+                yield event.plain_result(f"图片上传失败：{exc}")
+                return
+
+        if not message_str and not images:
             yield event.plain_result("空白memos")
             return
-        content_for_memo = self._inject_image_markdown(message_str, uploaded_image_urls)
+
+        content_for_memo = message_str
+        if use_storage:
+            content_for_memo = self._inject_image_markdown(
+                message_str, uploaded_image_urls
+            )
 
         # 获取引用
         reply = next(
@@ -140,6 +194,15 @@ class MyPlugin(Star):
                     comment_memo.content,
                     message_str,
                 )
+                if not use_storage and images:
+                    success, failed = await self._upload_image_attachments(
+                        images, comment_memo.name
+                    )
+                    if failed:
+                        yield event.plain_result(
+                            f"评论已创建，附件上传成功 {success} 张，失败 {failed} 张"
+                        )
+                        return
                 # TODO bot comment
                 yield event.plain_result(f"xxx")
                 return
@@ -160,5 +223,16 @@ class MyPlugin(Star):
             memos_id=created_memo.name,
             memos=created_memo.content,
         )
+
+        if not use_storage and images:
+            success, failed = await self._upload_image_attachments(
+                images, created_memo.name
+            )
+            if failed:
+                yield event.plain_result(
+                    f"memo 已创建，附件上传成功 {success} 张，失败 {failed} 张"
+                )
+                return
+
         # TODO bot comment
         yield event.plain_result(f"xxx")
