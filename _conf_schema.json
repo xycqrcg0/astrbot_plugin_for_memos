@@ -1,0 +1,72 @@
+{
+    "memos_config": {
+        "description": "memos配置",
+        "type": "object",
+        "items": {
+            "addr": {
+                "description": "memos连接地址",
+                "type": "string"
+            },
+            "user_token": {
+                "description": "用户账号token",
+                "type": "string"
+            },
+            "bot_token": {
+                "description": "bot账号token",
+                "type": "string"
+            },
+            "size": {
+                "description": "记忆memos的数量",
+                "type": "integer"
+            }
+        }
+    },
+    "llm": {
+        "description": "llm配置",
+        "type": "object",
+        "items": {
+            "model": {
+                "description": "生成tag模型",
+                "type": "string"
+            },
+            "tag_prompt": {
+                "description": "生成tag提示词",
+                "type": "string"
+            }
+        }
+    },
+    "storage": {
+        "description": "对象存储配置",
+        "type": "object",
+        "items": {
+            "endpoint": {
+                "description": "对象存储连接地址",
+                "type": "string"
+            },
+            "access_key": {
+                "description": "对象存储access_key",
+                "type": "string"
+            },
+            "secret_key": {
+                "description": "对象存储secret_key",
+                "type": "string"
+            },
+            "bucket": {
+                "description": "对象存储bucket",
+                "type": "string"
+            },
+            "key_prefix": {
+                "description": "对象存储key前缀，可选",
+                "type": "string"
+            },
+            "region": {
+                "description": "对象存储region，可选，默认auto",
+                "type": "string"
+            },
+            "public_base_url": {
+                "description": "对象存储公网访问前缀，可选",
+                "type": "string"
+            }
+        }
+    }
+}
