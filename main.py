@@ -1,6 +1,7 @@
 from collections import OrderedDict
 import mimetypes
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -9,6 +10,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import AstrBotConfig
 import astrbot.api.message_components as Comp
 from data.plugins.astrbot_plugin_for_memos.memos import MemosManager
+from data.plugins.astrbot_plugin_for_memos.prompt import tag_prompt_template
 from data.plugins.astrbot_plugin_for_memos.rich_content import MemoRichContentBuilder
 
 
@@ -35,7 +37,9 @@ class MyPlugin(Star):
 
         tag_tmpl = self.config.get("llm", {}).get("tag_prompt")
         self.tag_prompt = (
-            tag_tmpl if isinstance(tag_tmpl, str) and tag_tmpl.strip() else ""
+            tag_tmpl
+            if isinstance(tag_tmpl, str) and tag_tmpl.strip()
+            else tag_prompt_template
         )
         self.rich_content_builder = MemoRichContentBuilder(self.config.get("storage"))
 
@@ -62,6 +66,85 @@ class MyPlugin(Star):
             remaining = "\n".join(f"![]({url})" for url in image_urls[used:])
             result = f"{result}\n{remaining}" if result else remaining
         return result
+
+    def _build_tag_prompt(self, content: str) -> str:
+        if "{content}" in self.tag_prompt:
+            return self.tag_prompt.format(content=content)
+        return f"{self.tag_prompt}\n\n{content}"
+
+    @staticmethod
+    def _parse_tags(text: str) -> list[str]:
+        raw_parts = re.split(r"[,，、\n\t ]+", text.strip())
+        tags: list[str] = []
+        seen: set[str] = set()
+        for item in raw_parts:
+            cleaned = item.strip().strip("#").strip("[](){}\"'`")
+            if not cleaned:
+                continue
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            tags.append(cleaned)
+            if len(tags) >= 5:
+                break
+        return tags
+
+    @staticmethod
+    def _collect_image_urls_for_llm(
+        images: list[Comp.Image], uploaded_image_urls: list[str]
+    ) -> list[str]:
+        if uploaded_image_urls:
+            return uploaded_image_urls
+
+        urls: list[str] = []
+        for image in images:
+            source = (image.url or image.file or image.path or "").strip()
+            if source:
+                urls.append(source)
+        return urls
+
+    async def _generate_tags(
+        self,
+        event: AstrMessageEvent,
+        content: str,
+        image_urls: list[str] | None = None,
+    ) -> list[str]:
+        if not content:
+            return []
+
+        context_api: Any = self.context
+
+        llm_cfg = self.config.get("llm", {})
+        model_hint = llm_cfg.get("model") if isinstance(llm_cfg, dict) else None
+        prompt = self._build_tag_prompt(content)
+
+        provider_id = await context_api.get_current_chat_provider_id(
+            event.unified_msg_origin
+        )
+        llm_kwargs: dict[str, Any] = {}
+        if isinstance(model_hint, str) and model_hint.strip():
+            model_hint = model_hint.strip()
+            if context_api.get_provider_by_id(model_hint):
+                provider_id = model_hint
+            else:
+                llm_kwargs["model"] = model_hint
+
+        try:
+            response = await context_api.llm_generate(
+                chat_provider_id=provider_id,
+                prompt=prompt,
+                image_urls=image_urls or None,
+                **llm_kwargs,
+            )
+        except Exception:
+            if not image_urls:
+                raise
+            response = await context_api.llm_generate(
+                chat_provider_id=provider_id,
+                prompt=prompt,
+                **llm_kwargs,
+            )
+        return self._parse_tags(response.completion_text)
 
     def _extract_images(self, event: AstrMessageEvent) -> list[Comp.Image]:
         return [c for c in event.get_messages() if isinstance(c, Comp.Image)]
@@ -207,8 +290,25 @@ class MyPlugin(Star):
                 yield event.plain_result(f"xxx")
                 return
 
+        tags: list[str] | None = None
         try:
-            created_memo = self.user_memos_manager.create_memo(content=content_for_memo)
+            tag_image_urls = self._collect_image_urls_for_llm(
+                images, uploaded_image_urls
+            )
+            generated_tags = await self._generate_tags(
+                event,
+                content_for_memo,
+                image_urls=tag_image_urls,
+            )
+            tags = generated_tags or None
+        except Exception:
+            tags = None
+
+        try:
+            created_memo = self.user_memos_manager.create_memo(
+                content=content_for_memo,
+                tags=tags,
+            )
         except Exception as exc:
             yield event.plain_result(f"memo 创建失败：{exc}")
             return
@@ -216,6 +316,8 @@ class MyPlugin(Star):
         if not created_memo.name:
             yield event.plain_result("memo 创建失败：返回结果缺少 id")
             return
+
+        yield event.plain_result(f"tags: {', '.join(tags)}" if tags else " ")
 
         record_key = message_str
         self._set_memo_record(
