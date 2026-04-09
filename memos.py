@@ -51,6 +51,7 @@ class Memo(BaseModel):
     )
     relations: list[dict] | None = None
     reactions: list[MemoReaction] | None = None
+    memo: str | None = None
     parent: str | None = None
     # ...
 
