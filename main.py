@@ -32,12 +32,12 @@ class MyPlugin(Star):
 
         user_token = memos_cfg.get("user_token")
         bot_token = memos_cfg.get("bot_token")
-        if not user_token or not bot_token:
+        if not user_token or not bot_token or not self.addr:
             self.binding = False
         else:
             self.binding = True
-            self.user_memos_manager = MemosManager(user_token)
-            self.bot_memos_manager = MemosManager(bot_token)
+            self.user_memos_manager = MemosManager(user_token, self.addr)
+            self.bot_memos_manager = MemosManager(bot_token, self.addr)
 
         tag_tmpl = self.config.get("llm", {}).get("tag_prompt")
         self.tag_prompt = (

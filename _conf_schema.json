@@ -17,7 +17,7 @@
             },
             "size": {
                 "description": "记忆memos的数量",
-                "type": "integer"
+                "type": "int"
             }
         }
     },
@@ -35,10 +35,6 @@
             },
             "bot_comment_persona_id": {
                 "description": "bot评论使用的人格ID",
-                "type": "string"
-            },
-            "bot_comment_prompt": {
-                "description": "bot评论提示词模板，支持 {content} 占位",
                 "type": "string"
             },
             "bot_comment_model": {

@@ -3,7 +3,6 @@ from datetime import datetime
 from typing import Any
 
 import httpx
-from config.loader import ConfigManager
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -64,22 +63,22 @@ class ReactionRequest(BaseModel):
 class MemosManager:
     _pool: dict[str, "MemosManager"] = {}
     _lock = threading.Lock()
-    _config_manager = ConfigManager()
     _request_timeout = httpx.Timeout(15.0, connect=5.0)
 
-    def __new__(cls, token: str, *args, **kwargs):
+    def __new__(cls, token: str, base_url: str, *args, **kwargs):
         with cls._lock:
-            if token not in cls._pool:
+            pool_key = f"{token}::{base_url}"
+            if pool_key not in cls._pool:
                 instance = super().__new__(cls)
-                cls._pool[token] = instance
-            return cls._pool[token]
+                cls._pool[pool_key] = instance
+            return cls._pool[pool_key]
 
-    def __init__(self, token: str):
+    def __init__(self, token: str, base_url: str):
         if getattr(self, "_initialized", False):
             return
         self.token = token
         self.client = httpx.Client(
-            base_url=self._config_manager.get_config().memos.base_url,
+            base_url=base_url,
             headers={"Authorization": f"Bearer {self.token}"},
             timeout=self._request_timeout,
         )
