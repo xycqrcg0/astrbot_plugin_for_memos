@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import astrbot.api.message_components as Comp
-from astrbot.api import AstrBotConfig
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
 from data.plugins.astrbot_plugin_for_memos.memos import AIMemosResponse, MemosManager
@@ -34,10 +34,18 @@ class MyPlugin(Star):
         bot_token = memos_cfg.get("bot_token")
         if not user_token or not bot_token or not self.addr:
             self.binding = False
+            logger.warning(
+                "memos plugin binding disabled: addr/user_token/bot_token missing"
+            )
         else:
             self.binding = True
             self.user_memos_manager = MemosManager(user_token, self.addr)
             self.bot_memos_manager = MemosManager(bot_token, self.addr)
+            logger.debug(
+                "memos plugin binding enabled: addr=%s memo_map_size=%s",
+                self.addr,
+                self.memo_map_size,
+            )
 
         tag_tmpl = self.config.get("llm", {}).get("tag_prompt")
         self.tag_prompt = (
@@ -57,6 +65,19 @@ class MyPlugin(Star):
     # 格式化
     def _normalize_key(self, message_str: str | None) -> str:
         return (message_str or "").strip()
+
+    @staticmethod
+    def _strip_m_command_prefix(message_str: str) -> str:
+        """先这样吧"""
+        text = (message_str or "").strip()
+        if not text:
+            return ""
+
+        parts = text.split(maxsplit=1)
+        command = parts[0].lower()
+        if command in {"m", "/m"}:
+            return parts[1].strip() if len(parts) > 1 else ""
+        return text
 
     def _inject_image_markdown(self, message_str: str, image_urls: list[str]) -> str:
         """将图片 URL 注入到 message_str 中，使用 Markdown 格式 ![](url)"""
@@ -267,8 +288,8 @@ class MyPlugin(Star):
                     content=(parsed.content or "").strip(),
                     reaction=(parsed.reaction or "").strip() or None,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("解析 bot 评论 JSON 失败，将按纯文本处理: %s", exc)
 
         return AIMemosResponse(content=completion_text, reaction=None)
 
@@ -307,7 +328,13 @@ class MyPlugin(Star):
                     memo_name=memo_name,
                 )
                 success += 1
-            except Exception:
+            except Exception as exc:
+                logger.exception(
+                    "upload image attachment failed: memo_name=%s index=%s error=%s",
+                    memo_name,
+                    idx,
+                    exc,
+                )
                 failed += 1
         return success, failed
 
@@ -343,6 +370,10 @@ class MyPlugin(Star):
             self.memo_map.move_to_end(new_key)
         else:
             self.memo_map.move_to_end(key)
+
+        logger.debug(
+            "comment record updated: key=%s new_key=%s record=%s", key, new_key, record
+        )
         return True
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
@@ -350,12 +381,17 @@ class MyPlugin(Star):
     @filter.command("m")
     async def m_command(self, event: AstrMessageEvent):
         """发送memos, 如果同时有引用并且引用的是上一个memos(最后一条评论, 如果重复, 会覆盖), 视为上一个memos的评论; 评论在memos下会铺展开, 不会嵌套"""
+        logger.debug("m command received: origin=%s", event.unified_msg_origin)
         if not self.binding:
+            logger.warning("m command rejected: plugin not bound")
             yield event.plain_result("请先提供user_token和bot_token")
             return
         if not self.addr:
+            logger.warning("m command rejected: memos addr missing")
             yield event.plain_result("请先配置memos连接地址addr")
             return
+
+        logger.info("m command processing started")
 
         message_str = self._normalize_key(event.message_str)
         images = self._extract_images(event)
@@ -368,6 +404,7 @@ class MyPlugin(Star):
                     event
                 )
             except Exception as exc:
+                logger.exception("rich content image upload failed: %s", exc)
                 yield event.plain_result(f"图片上传失败：{exc}")
                 return
 
@@ -375,10 +412,15 @@ class MyPlugin(Star):
             yield event.plain_result("空白memos")
             return
 
-        content_for_memo = message_str
+        content_for_memo = self._strip_m_command_prefix(message_str)
+
+        if not content_for_memo and not images:
+            yield event.plain_result("空白memos")
+            return
+
         if use_storage:
             content_for_memo = self._inject_image_markdown(
-                message_str, uploaded_image_urls
+                content_for_memo, uploaded_image_urls
             )
 
         # 获取引用
@@ -386,21 +428,25 @@ class MyPlugin(Star):
             (c for c in event.get_messages() if isinstance(c, Comp.Reply)), None
         )
         if reply:
+            logger.info("m command has reply: quoted_message=%s", reply.message_str)
             quoted_text = self._normalize_key(reply.message_str)
             # 仅当引用文本命中最近缓存的 memo 时，才作为评论处理
             if quoted_text and quoted_text in self.memo_map:
                 target_memo_id = self.memo_map[quoted_text][0]
+                logger.debug("creating comment memo: target_memo_id=%s", target_memo_id)
                 try:
                     comment_memo = self.user_memos_manager.commit_memo(
                         memo_name=target_memo_id,
                         content=content_for_memo,
+                        visibility="PROTECTED",
                     )
                 except Exception as exc:
+                    logger.exception("create comment memo failed: %s", exc)
                     yield event.plain_result(f"评论创建失败：{exc}")
                     return
                 self._append_comment_record(
                     quoted_text,
-                    comment_memo.content,
+                    content_for_memo,
                     message_str,
                 )
                 yield event.plain_result(f"{comment_memo.content}")
@@ -416,7 +462,6 @@ class MyPlugin(Star):
                             )
                             return
 
-                bot_comment_result = AIMemosResponse(content="", reaction=None)
                 try:
                     bot_comment_result = await self._generate_bot_comment(
                         event,
@@ -426,20 +471,21 @@ class MyPlugin(Star):
                         ),
                         memo_context_key=quoted_text,
                     )
-                except Exception:
-                    bot_comment_result = AIMemosResponse(content="", reaction=None)
-
-                bot_comment_text = (bot_comment_result.content or "").strip()
-                bot_comment_reaction = (bot_comment_result.reaction or "").strip()
+                except Exception as exc:
+                    logger.exception("生成 bot 评论失败: %s", exc)
+                    bot_comment_text = ""
+                else:
+                    bot_comment_text = (bot_comment_result.content or "").strip()
 
                 if bot_comment_text:
                     try:
                         self.bot_memos_manager.commit_memo(
                             memo_name=target_memo_id,
                             content=bot_comment_text,
+                            visibility="PROTECTED",
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.exception("create bot comment failed: %s", exc)
 
                     current_key = self._normalize_key(message_str) or quoted_text
                     self._append_comment_record(
@@ -448,18 +494,6 @@ class MyPlugin(Star):
                         bot_comment_text,
                     )
                     yield event.plain_result(bot_comment_text)
-
-                if bot_comment_reaction:
-                    try:
-                        self.bot_memos_manager.add_reaction(
-                            memo_name=target_memo_id,
-                            reaction_type=bot_comment_reaction,
-                        )
-                    except Exception:
-                        pass
-
-                if bot_comment_text:
-                    return
 
                 return
 
@@ -474,15 +508,18 @@ class MyPlugin(Star):
                 image_urls=tag_image_urls,
             )
             tags = generated_tags or None
-        except Exception:
+        except Exception as exc:
+            logger.exception("生成 tags 失败: %s", exc)
             tags = None
 
         try:
             created_memo = self.user_memos_manager.create_memo(
                 content=content_for_memo,
                 tags=tags,
+                visibility="PROTECTED",
             )
         except Exception as exc:
+            logger.exception("create memo failed: %s", exc)
             yield event.plain_result(f"memo 创建失败：{exc}")
             return
 
@@ -507,7 +544,6 @@ class MyPlugin(Star):
                 )
                 return
 
-        bot_comment_result = AIMemosResponse(content="", reaction=None)
         try:
             bot_comment_result = await self._generate_bot_comment(
                 event,
@@ -517,20 +553,31 @@ class MyPlugin(Star):
                 ),
                 memo_context_key=record_key,
             )
-        except Exception:
-            bot_comment_result = AIMemosResponse(content="", reaction=None)
-
-        bot_comment_text = (bot_comment_result.content or "").strip()
-        bot_comment_reaction = (bot_comment_result.reaction or "").strip()
+            logger.debug(
+                "bot comment generated: content=%s reaction=%s",
+                bot_comment_result.content,
+                bot_comment_result.reaction,
+            )
+            logger.debug(
+                "bot comment result details: %s", bot_comment_result.model_dump()
+            )
+        except Exception as exc:
+            logger.exception("生成 bot 评论失败: %s", exc)
+            bot_comment_text = ""
+            bot_comment_reaction = ""
+        else:
+            bot_comment_text = (bot_comment_result.content or "").strip()
+            bot_comment_reaction = (bot_comment_result.reaction or "").strip()
 
         if bot_comment_text:
             try:
                 self.bot_memos_manager.commit_memo(
                     memo_name=created_memo.name,
                     content=bot_comment_text,
+                    visibility="PROTECTED",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.exception("create bot comment for memo failed: %s", exc)
 
             self._append_comment_record(
                 record_key,
@@ -544,8 +591,8 @@ class MyPlugin(Star):
                     memo_name=created_memo.name,
                     reaction_type=bot_comment_reaction,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.exception("add bot reaction for memo failed: %s", exc)
 
         if bot_comment_text:
             yield event.plain_result(bot_comment_text)
@@ -554,3 +601,31 @@ class MyPlugin(Star):
             yield event.plain_result(f"tags: {', '.join(tags)}")
         else:
             yield event.plain_result("tags: ")
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("mmap")
+    async def mmap_command(self, event: AstrMessageEvent):
+        if not self.memo_map:
+            yield event.plain_result("record map 为空")
+            return
+
+        lines: list[str] = [f"record map size: {len(self.memo_map)}"]
+        for idx, (key, record) in enumerate(self.memo_map.items(), start=1):
+            memo_id = str(record[0]).strip() if len(record) > 0 else ""
+            memo_text = str(record[1]).strip() if len(record) > 1 else ""
+            comments = [str(c).strip() for c in record[2:] if str(c).strip()]
+
+            key_preview = key.replace("\n", " ")
+            key_preview = f"{key_preview}..."
+
+            memo_preview = memo_text.replace("\n", " ")
+            memo_preview = f"{memo_preview}..."
+
+            lines.append(
+                f"{idx}. key={key_preview} | memo_id={memo_id} | comments={len(comments)}"
+            )
+            if memo_preview:
+                lines.append(f"   memo={memo_preview}")
+
+        yield event.plain_result("\n".join(lines))

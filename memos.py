@@ -2,6 +2,7 @@ import threading
 from datetime import datetime
 from typing import Any
 
+from astrbot.api import logger
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -83,6 +84,7 @@ class MemosManager:
             timeout=self._request_timeout,
         )
         self._initialized = True
+        logger.info("MemosManager initialized: base_url=%s", base_url)
 
     def close(self) -> None:
         self.client.close()
@@ -91,6 +93,12 @@ class MemosManager:
         if response.is_success:
             return
         snippet = (response.text or "")[:500]
+        logger.error(
+            "memos request failed: action=%s status=%s body=%s",
+            action,
+            response.status_code,
+            snippet,
+        )
         raise RuntimeError(
             f"{action} failed: status={response.status_code}, body={snippet}"
         )
@@ -131,6 +139,11 @@ class MemosManager:
             创建的 memo 数据
         """
 
+        # 神了，传参tags无效
+        content += "\n"
+        for t in tags or []:
+            content += f"#{t} "
+
         memo_data = Memo(
             content=content,
             state=state,
@@ -139,6 +152,7 @@ class MemosManager:
             attachments=attachments,
             **kwargs,
         ).model_dump(exclude_none=True)
+        logger.info("create memo request: {memo_data}")
         response = self.client.post("/memos", json=memo_data)
         res = self._parse_memo_response(response, "create memo")
         return res
@@ -177,6 +191,7 @@ class MemosManager:
             attachments=attachments,
             **kwargs,
         ).model_dump(exclude_none=True)
+        logger.info("commit memo request: memo_name=%s", memo_name)
         response = self.client.post(f"/{memo_name}/comments", json=memo_data)
         return self._parse_memo_response(response, "commit memo")
 
@@ -189,7 +204,7 @@ class MemosManager:
             force: if set to true, the memo will be deleted even if it has associated data.
         """
 
-        response = self.client.delete(f"/{memo_name}?force={str(force).lower()}")
+        response = self.client.delete(f"/memos/{memo_name}?force={str(force).lower()}")
         self._raise_for_response(response, "delete memo")
 
     def add_reaction(self, memo_name: str, reaction_type: str) -> None:
@@ -208,6 +223,7 @@ class MemosManager:
                 reaction_type=reaction_type,
             ),
         ).model_dump(exclude_none=True)
+        logger.info("add reaction request: memo_name=%s", memo_name)
 
         response = self.client.post(
             f"/{memo_name}/reactions",
@@ -215,7 +231,7 @@ class MemosManager:
         )
         self._raise_for_response(response, "add reaction")
 
-    def del_reaction(self, reaction: str) -> None:
+    def del_reaction(self, memo, reaction: str) -> None:
         """
         删除 memo 的 reaction
 
@@ -224,7 +240,7 @@ class MemosManager:
         """
 
         response = self.client.delete(
-            f"/reactions/{reaction}",
+            f"/{memo}/reactions/{reaction}",
         )
         self._raise_for_response(response, "delete reaction")
 
@@ -260,6 +276,11 @@ class MemosManager:
             "memo": memo_name,
             "externalLink": externalLink,
         }
+        logger.info(
+            "commit attachment request: memo_name=%s filename=%s",
+            memo_name,
+            filename,
+        )
         response = self.client.post(
             "/attachments",
             json=attachment_data,
