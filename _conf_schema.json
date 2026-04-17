@@ -5,6 +5,7 @@
         "items": {
             "addr": {
                 "description": "memos连接地址",
+                "hint": "xxx/api/v1 形式",
                 "type": "string"
             },
             "user_token": {
@@ -26,11 +27,12 @@
         "type": "object",
         "items": {
             "model": {
-                "description": "生成tag模型",
+                "description": "用于生成tag的llm模型",
                 "type": "string"
             },
             "tag_prompt": {
                 "description": "生成tag提示词",
+                "hint": "默认：你是一位专业的情感分析师。你的任务是根据用户提供的日记随笔内容，提取出相关的标签。请严格遵循以下要求：\n1.这些标签可以是名词或者形容词，描述用户的情感状态、兴趣爱好、性格特征等。\n2.确保标签简洁明了，每个标签以空格分割，注意不要以 # 开头，按照指定格式进行输出，不要输出任何多余信息。例如：\n快乐 孤独 旅行 美食\n\n日记随笔内容：\n{content}\n请直接输出结果，不要添加任何解释或额外信息，以纯字符串输出。",
                 "type": "string"
             },
             "bot_comment_persona_id": {
@@ -38,13 +40,13 @@
                 "type": "string"
             },
             "bot_comment_model": {
-                "description": "bot评论模型或Provider ID，可选",
+                "description": "用于bot评论的llm模型",
                 "type": "string"
             }
         }
     },
     "storage": {
-        "description": "对象存储配置",
+        "description": "对象存储配置(可选)",
         "type": "object",
         "items": {
             "endpoint": {

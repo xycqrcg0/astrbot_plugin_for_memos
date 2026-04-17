@@ -364,15 +364,19 @@ class MyPlugin(Star):
         record.append(comment)
 
         # 新追加的 comment 作为新 key, 传入的new_key是未替换过的message_str
-        if new_key and new_key != key:
+        new_key_norm = self._normalize_key(new_key)
+        if new_key_norm and new_key_norm != key:
             self.memo_map.pop(key)
-            self.memo_map[new_key] = record
-            self.memo_map.move_to_end(new_key)
+            self.memo_map[new_key_norm] = record
+            self.memo_map.move_to_end(new_key_norm)
         else:
             self.memo_map.move_to_end(key)
 
         logger.debug(
-            "comment record updated: key=%s new_key=%s record=%s", key, new_key, record
+            "comment record updated: key=%s new_key=%s record=%s",
+            key,
+            new_key_norm,
+            record,
         )
         return True
 
