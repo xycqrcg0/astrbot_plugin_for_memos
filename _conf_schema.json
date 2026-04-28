@@ -16,8 +16,8 @@
                 "description": "bot账号token",
                 "type": "string"
             },
-            "size": {
-                "description": "记忆memos的数量",
+            "record_ttl_days": {
+                "description": "memo记录保留天数，超期自动删除，默认7天",
                 "type": "int"
             }
         }
