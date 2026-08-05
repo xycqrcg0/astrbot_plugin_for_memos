@@ -13,7 +13,7 @@ tag_prompt_template = """
 
 bot_comment_prompt_template = """
 接下来你会对日记随笔进行回复与评论。
-content: 
+content:
 {content}
 
 ## 格式要求

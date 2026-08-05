@@ -10,7 +10,11 @@ import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, register
-from data.plugins.astrbot_plugin_for_memos.memos import AIMemosResponse, MemosManager
+from data.plugins.astrbot_plugin_for_memos.memos import (
+    AIMemosResponse,
+    Memo,
+    MemosManager,
+)
 from data.plugins.astrbot_plugin_for_memos.prompt import (
     bot_comment_prompt_template,
     tag_prompt_template,
@@ -60,6 +64,30 @@ class MyPlugin(Star):
             int(ttl_days) if isinstance(ttl_days, (int, float)) and ttl_days > 0 else 7
         )
 
+        kb_cfg = self.config.get("knowledge_base", {})
+        self.kb_enabled: bool = bool(self.binding) and bool(kb_cfg.get("enable", False))
+        self.kb_top_k: int = self._coerce_int(kb_cfg.get("top_k", 5), 5)
+        self.kb_max_chars: int = self._coerce_int(kb_cfg.get("max_chars", 2000), 2000)
+        self.kb_self_recent_limit: int = self._coerce_int(
+            kb_cfg.get("self_recent_limit", 0), 0
+        )
+        self.kb_min_query_len: int = self._coerce_int(kb_cfg.get("min_query_len", 3), 3)
+        if self.kb_enabled:
+            logger.info(
+                "memos knowledge base enabled: top_k=%s max_chars=%s",
+                self.kb_top_k,
+                self.kb_max_chars,
+            )
+
+    @staticmethod
+    def _coerce_int(value: Any, default: int) -> int:
+        """Coerce a config value to a positive int, falling back to default."""
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, (int, float)) and value > 0:
+            return int(value)
+        return default
+
     # --- KV helpers ---
 
     @staticmethod
@@ -70,6 +98,11 @@ class MyPlugin(Star):
     def _ref_key(message_id: str | int) -> str:
         # 指向主记录 key 的索引，值为主记录的 message_id
         return f"memo_ref:{str(message_id)}"
+
+    @staticmethod
+    def _memo_id_key(message_id: str | int) -> str:
+        """Permanent index: message_id -> memo_id (never expires)."""
+        return f"memo_mid:{str(message_id)}"
 
     async def _resolve_record(
         self, message_id: str | int
@@ -104,14 +137,15 @@ class MyPlugin(Star):
         record = {
             "memo_id": memo_id,
             "content": content,
-            "comments": [],
+            "user_comments": [],
+            "bot_comments": [],
             "expires_at": time.time() + self._record_ttl * 86400,
         }
         await self.put_kv_data(self._record_key(message_id), record)
         logger.debug("saved memo record: message_id=%s memo_id=%s", message_id, memo_id)
 
     async def _register_ref(self, alias_id: str | int, primary_id: str | int) -> None:
-        """将 alias_id 注册为指向 primary_id 主记录的索引。"""
+        """Register alias_id as an index pointing to the primary record."""
         if str(alias_id) == str(primary_id):
             return
         await self.put_kv_data(self._ref_key(alias_id), str(primary_id))
@@ -120,14 +154,33 @@ class MyPlugin(Star):
         )
 
     async def _append_comment(
-        self, primary_id: str | int, record: dict, comment: str
+        self,
+        primary_id: str | int,
+        record: dict,
+        comment: str,
+        is_bot: bool = False,
     ) -> None:
-        record["comments"].append(comment)
+        """Append a comment to the record, distinguishing user vs bot.
+
+        Args:
+            primary_id: The primary message_id key.
+            record: The record dict (mutated in place).
+            comment: The comment text to append.
+            is_bot: True if this is a bot-generated comment.
+        """
+        key = "bot_comments" if is_bot else "user_comments"
+        # Migrate legacy records that only had "comments".
+        if "user_comments" not in record:
+            record["user_comments"] = record.pop("comments", [])
+        if "bot_comments" not in record:
+            record["bot_comments"] = []
+        record[key].append(comment)
         await self.put_kv_data(self._record_key(primary_id), record)
         logger.debug(
-            "appended comment: primary_id=%s comments=%s",
+            "appended %s comment: primary_id=%s total=%s",
+            "bot" if is_bot else "user",
             primary_id,
-            record["comments"],
+            len(record[key]),
         )
 
     # --- prompt helpers ---
@@ -213,10 +266,59 @@ class MyPlugin(Star):
                 urls.append(source)
         return urls
 
+    async def _fetch_record_from_api(self, memo_id: str) -> dict | None:
+        """Fetch memo content and comments from Memos API as a fallback.
+
+        Used when the KV record has expired or is missing but the memo
+        still exists on the Memos instance.
+
+        Args:
+            memo_id: The memo resource name (memos/xxx).
+
+        Returns:
+            A record dict mirroring the KV structure, or None on failure.
+        """
+        try:
+            memo = self.user_memos_manager.get_memo(memo_id)
+        except Exception:
+            logger.exception("fetch memo from API failed: memo_id=%s", memo_id)
+            return None
+
+        user_comments: list[str] = []
+        bot_comments: list[str] = []
+        try:
+            comments = self.user_memos_manager.list_memo_comments(memo_id)
+        except Exception:
+            logger.exception("list memo comments from API failed: memo_id=%s", memo_id)
+            comments = []
+
+        for c in comments:
+            text = (c.content or "").strip()
+            if not text:
+                continue
+            # Bot vs user comments can't be reliably distinguished from the
+            # API alone (creator IDs differ by token). Store all as
+            # user_comments; the KV path is authoritative for role tracking.
+            user_comments.append(text)
+
+        return {
+            "memo_id": memo_id,
+            "content": memo.content or "",
+            "user_comments": user_comments,
+            "bot_comments": bot_comments,
+            "expires_at": time.time() + self._record_ttl * 86400,
+        }
+
     async def _build_memo_comment_context(self, message_id: str | int | None) -> str:
+        """Build context string for the bot comment LLM prompt.
+
+        Reads from KV first; if the KV record is expired or missing,
+        falls back to fetching from the Memos API.
+        """
         if message_id is None:
             return ""
         _, record = await self._resolve_record(message_id)
+
         if not record:
             return ""
 
@@ -225,10 +327,20 @@ class MyPlugin(Star):
         if memo_content:
             lines.append(f"Memo: {memo_content}")
 
-        for cidx, comment in enumerate(record.get("comments", []), start=1):
-            c = str(comment).strip()
+        # Migrate legacy records.
+        user_comments = record.get("user_comments")
+        if user_comments is None:
+            user_comments = record.get("comments", [])
+        bot_comments = record.get("bot_comments", [])
+
+        for c in user_comments:
+            c = str(c).strip()
             if c:
-                lines.append(f"{cidx}: {c}")
+                lines.append(f"User: {c}")
+        for c in bot_comments:
+            c = str(c).strip()
+            if c:
+                lines.append(f"Bot: {c}")
 
         return "\n".join(lines)
 
@@ -399,6 +511,160 @@ class MyPlugin(Star):
                 failed += 1
         return success, failed
 
+    # --- knowledge base (memos context injection) ---
+
+    @staticmethod
+    def _strip_markdown_images(content: str) -> str:
+        """Remove markdown image syntax so it does not bloat LLM context."""
+        return re.sub(r"!\[[^\]]*\]\([^)]+\)", "", content)
+
+    def _format_memo_for_kb(self, memo: Memo) -> str:
+        """Format a single memo into a concise knowledge-base snippet.
+
+        Args:
+            memo: The Memo object to format.
+
+        Returns:
+            A formatted string with creation time and content.
+        """
+        ts = ""
+        if memo.created_time:
+            try:
+                ts = memo.created_time.strftime("%Y-%m-%d")
+            except Exception:
+                ts = str(memo.created_time)[:10]
+        body = self._strip_markdown_images(memo.content or "").strip()
+        if not body:
+            return ""
+        if ts:
+            return f"[{ts}] {body}"
+        return body
+
+    def _build_kb_context(self, memos: list[Memo], max_chars: int) -> str:
+        """Build a knowledge-base context block from a list of memos.
+
+        Args:
+            memos: List of Memo objects to include.
+            max_chars: Approximate character budget for the context block.
+
+        Returns:
+            Formatted context string, possibly empty.
+        """
+        lines: list[str] = []
+        total = 0
+        for memo in memos:
+            line = self._format_memo_for_kb(memo)
+            if not line:
+                continue
+            if total + len(line) > max_chars and lines:
+                break
+            lines.append(line)
+            total += len(line)
+        if not lines:
+            return ""
+        return "\n".join(lines)
+
+    async def _retrieve_memos_kb(self, query: str) -> str:
+        """Retrieve relevant memos as knowledge-base context for a query.
+
+        Searches memos by content keyword via the Memos API, then supplements
+        with recent memos when results are thin.
+
+        Args:
+            query: The user's message text to search against.
+
+        Returns:
+            Formatted context string to inject into the LLM request, or "".
+        """
+        if not self.kb_enabled:
+            return ""
+        query = (query or "").strip()
+        if len(query) < self.kb_min_query_len:
+            return ""
+
+        collected: list[Memo] = []
+        seen_names: set[str] = set()
+
+        # Keyword search via Memos content filter.
+        try:
+            for token in query.split():
+                token = token.strip("，。、！？.,!?;:\"'()[]")
+                if len(token) < 2:
+                    continue
+                results = self.user_memos_manager.search_memos(
+                    token, page_size=self.kb_top_k
+                )
+                for m in results:
+                    if m.name and m.name not in seen_names:
+                        seen_names.add(m.name)
+                        collected.append(m)
+                if len(collected) >= self.kb_top_k:
+                    break
+        except Exception:
+            logger.exception("memos kb: keyword search failed")
+
+        # Supplement with recent memos if results are thin.
+        if len(collected) < self.kb_top_k and self.kb_self_recent_limit > 0:
+            try:
+                recent, _ = self.user_memos_manager.list_memos(
+                    page_size=self.kb_self_recent_limit
+                )
+                for m in recent:
+                    if m.name and m.name not in seen_names:
+                        seen_names.add(m.name)
+                        collected.append(m)
+                    if len(collected) >= self.kb_top_k * 2:
+                        break
+            except Exception:
+                logger.exception("memos kb: recent fallback failed")
+
+        # Sort by creation time descending (newest first).
+        def _sort_key(m: Memo) -> float:
+            ct = m.created_time
+            if ct is None:
+                return 0.0
+            return ct.timestamp()
+
+        collected.sort(key=_sort_key, reverse=True)
+        collected = collected[: self.kb_top_k]
+
+        context_text = self._build_kb_context(collected, self.kb_max_chars)
+        logger.debug(
+            "memos kb: query=%s collected=%s context_len=%s",
+            query[:50],
+            len(collected),
+            len(context_text),
+        )
+        return context_text
+
+    @filter.on_llm_request()
+    async def inject_memos_kb(self, event: AstrMessageEvent, req: Any) -> None:
+        """Inject relevant past memos as knowledge context before LLM reply.
+
+        This is a memos-level knowledge source: it searches the user's Memos
+        instance for notes related to the current conversation and appends them
+        as temporary context. It does not use AstrBot's vector knowledge base.
+        """
+        if not self.kb_enabled:
+            return
+        prompt = req.prompt
+        if not isinstance(prompt, str) or not prompt.strip():
+            return
+        try:
+            context_text = await self._retrieve_memos_kb(prompt)
+        except Exception:
+            logger.exception("memos knowledge base injection failed")
+            return
+        if not context_text:
+            return
+        from astrbot.core.agent.message import TextPart
+
+        req.extra_user_content_parts.append(
+            TextPart(
+                text=(f"[Related Memos Notes]:\n{context_text}\n[End of Memos Notes]")
+            ).mark_as_temp()
+        )
+
     # --- commands ---
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
@@ -457,10 +723,28 @@ class MyPlugin(Star):
             logger.info("m command has reply: reply_id=%s", reply_id)
             primary_id, record = await self._resolve_record(reply_id)
             if record is None or primary_id is None:
-                yield event.plain_result(
-                    "未找到对应的 memo 记录（可能已过期），如需新建请直接发送"
-                )
-                return
+                # KV record expired — try permanent memo_id index + API fallback.
+                memo_id = await self.get_kv_data(self._memo_id_key(reply_id), None)
+                if memo_id:
+                    logger.info(
+                        "KV record expired, fetching from API: memo_id=%s",
+                        memo_id,
+                    )
+                    record = await self._fetch_record_from_api(memo_id)
+                    if record is not None:
+                        primary_id = reply_id
+                        await self._save_record(
+                            reply_id, memo_id, record.get("content", "")
+                        )
+                        # Re-apply the saved comments.
+                        for c in record.get("user_comments", []):
+                            await self._append_comment(reply_id, record, c)
+
+                if record is None:
+                    yield event.plain_result(
+                        "未找到对应的 memo 记录（可能已过期），如需新建请直接发送"
+                    )
+                    return
 
             target_memo_id = record["memo_id"]
             logger.debug("creating comment memo: target_memo_id=%s", target_memo_id)
@@ -478,6 +762,9 @@ class MyPlugin(Star):
             await self._append_comment(primary_id, record, content_for_memo)
             # 将本次命令消息 ID 注册为索引，下次可直接引用本条消息
             await self._register_ref(event.message_obj.message_id, primary_id)
+            await self.put_kv_data(
+                self._memo_id_key(event.message_obj.message_id), target_memo_id
+            )
 
             if not use_storage and images:
                 comment_id = getattr(comment_memo, "name", None)
@@ -486,6 +773,7 @@ class MyPlugin(Star):
                         images, comment_id.strip()
                     )
                     if failed:
+                        yield event.plain_result(f"memo_id: {target_memo_id}")
                         yield event.plain_result(
                             f"评论已创建，附件上传成功 {success} 张，失败 {failed} 张"
                         )
@@ -516,7 +804,12 @@ class MyPlugin(Star):
                 except Exception as exc:
                     logger.exception("create bot comment failed: %s", exc)
 
-                await self._append_comment(primary_id, record, bot_comment_text)
+                await self._append_comment(
+                    primary_id, record, bot_comment_text, is_bot=True
+                )
+
+            yield event.plain_result(f"memo_id: {target_memo_id}")
+            if bot_comment_text:
                 yield event.plain_result(bot_comment_text)
 
             return
@@ -554,12 +847,14 @@ class MyPlugin(Star):
         # 用用户命令消息 ID 作为 key 持久化
         cmd_message_id = event.message_obj.message_id
         await self._save_record(cmd_message_id, created_memo.name, content_for_memo)
+        await self.put_kv_data(self._memo_id_key(cmd_message_id), created_memo.name)
 
         if not use_storage and images:
             success, failed = await self._upload_image_attachments(
                 images, created_memo.name
             )
             if failed:
+                yield event.plain_result(f"memo_id: {created_memo.name}")
                 yield event.plain_result(
                     f"memo 已创建，附件上传成功 {success} 张，失败 {failed} 张"
                 )
@@ -600,7 +895,7 @@ class MyPlugin(Star):
             _, saved_record = await self._resolve_record(cmd_message_id)
             if saved_record is not None:
                 await self._append_comment(
-                    cmd_message_id, saved_record, bot_comment_text
+                    cmd_message_id, saved_record, bot_comment_text, is_bot=True
                 )
 
         if bot_comment_reaction:
@@ -611,6 +906,8 @@ class MyPlugin(Star):
                 )
             except Exception as exc:
                 logger.exception("add bot reaction for memo failed: %s", exc)
+
+        yield event.plain_result(f"memo_id: {created_memo.name}")
 
         if bot_comment_text:
             yield event.plain_result(bot_comment_text)

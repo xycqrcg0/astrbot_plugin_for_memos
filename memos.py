@@ -2,9 +2,10 @@ import threading
 from datetime import datetime
 from typing import Any
 
-from astrbot.api import logger
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+
+from astrbot.api import logger
 
 
 class AIMemosResponse(BaseModel):
@@ -115,6 +116,32 @@ class MemosManager:
             raise ValueError(f"{action} failed: missing 'name' field in response")
         return res
 
+    def _parse_memo_list_response(
+        self, response: httpx.Response, action: str
+    ) -> list[Memo]:
+        """Parse a list-memos API response into a list of Memo objects.
+
+        Args:
+            response: The httpx response from a list/search endpoint.
+            action: Human-readable action label for error messages.
+
+        Returns:
+            List of Memo objects (may be empty).
+        """
+        self._raise_for_response(response, action)
+        try:
+            payload: Any = response.json()
+        except ValueError as exc:
+            raise ValueError(f"{action} failed: invalid JSON response") from exc
+
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("memos", [])
+        else:
+            items = []
+        return [Memo.model_validate(item) for item in items if isinstance(item, dict)]
+
     def create_memo(
         self,
         content: str,
@@ -152,7 +179,7 @@ class MemosManager:
             attachments=attachments,
             **kwargs,
         ).model_dump(exclude_none=True)
-        logger.info("create memo request: {memo_data}")
+        logger.info("create memo request: %s", memo_data)
         response = self.client.post("/memos", json=memo_data)
         res = self._parse_memo_response(response, "create memo")
         return res
@@ -204,8 +231,100 @@ class MemosManager:
             force: if set to true, the memo will be deleted even if it has associated data.
         """
 
-        response = self.client.delete(f"/memos/{memo_name}?force={str(force).lower()}")
+        response = self.client.delete(f"/{memo_name}?force={str(force).lower()}")
         self._raise_for_response(response, "delete memo")
+
+    def get_memo(self, memo_name: str) -> Memo:
+        """Get a single memo by its resource name.
+
+        Args:
+            memo_name: memo resource name (memos/xxx)
+
+        Returns:
+            The Memo object.
+        """
+        response = self.client.get(f"/{memo_name}")
+        return self._parse_memo_response(response, "get memo")
+
+    def list_memo_comments(self, memo_name: str, page_size: int = 50) -> list[Memo]:
+        """List comments (child memos) under a parent memo.
+
+        Args:
+            memo_name: Parent memo resource name (memos/xxx).
+            page_size: Maximum number of comments to return.
+
+        Returns:
+            List of comment Memo objects.
+        """
+        params = {"pageSize": str(max(1, min(page_size, 1000)))}
+        response = self.client.get(f"/{memo_name}/comments", params=params)
+        comments = self._parse_memo_list_response(response, "list memo comments")
+        logger.debug(
+            "list memo comments: memo_name=%s count=%s", memo_name, len(comments)
+        )
+        return comments
+
+    def list_memos(
+        self,
+        page_size: int = 50,
+        page_token: str | None = None,
+        state: str = "NORMAL",
+        order_by: str = "create_time desc",
+        filter: str | None = None,
+    ) -> tuple[list[Memo], str | None]:
+        """List memos with pagination and optional CEL filter.
+
+        Args:
+            page_size: Maximum number of memos to return (1-1000).
+            page_token: Token from a previous list response for pagination.
+            state: Memo state filter (NORMAL, ARCHIVED, STATE_UNSPECIFIED).
+            order_by: Sort order (e.g. "create_time desc").
+            filter: Optional CEL filter expression, e.g.
+                ``content.contains("keyword")`` or ``"work" in tags``.
+
+        Returns:
+            A tuple of (list of Memo objects, next page token or None).
+        """
+        params: dict[str, Any] = {
+            "pageSize": str(max(1, min(page_size, 1000))),
+            "state": state,
+            "orderBy": order_by,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        if filter:
+            params["filter"] = filter
+        response = self.client.get("/memos", params=params)
+        memos = self._parse_memo_list_response(response, "list memos")
+        next_token: str | None = None
+        try:
+            payload: Any = response.json()
+            if isinstance(payload, dict):
+                next_token = payload.get("nextPageToken") or None
+        except ValueError:
+            pass
+        logger.debug("list memos: count=%s next_token=%s", len(memos), next_token)
+        return memos, next_token
+
+    def search_memos(self, keyword: str, page_size: int = 20) -> list[Memo]:
+        """Search memos by content keyword using the Memos CEL filter.
+
+        Args:
+            keyword: Content substring to search for.
+            page_size: Maximum number of results to return.
+
+        Returns:
+            List of matching Memo objects (may be empty).
+        """
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return []
+        # Escape double quotes inside the keyword for CEL string literal.
+        escaped = keyword.replace("\\", "\\\\").replace('"', '\\"')
+        filter_expr = f'content.contains("{escaped}")'
+        memos, _ = self.list_memos(page_size=page_size, filter=filter_expr)
+        logger.debug("search memos: keyword=%s count=%s", keyword, len(memos))
+        return memos
 
     def add_reaction(self, memo_name: str, reaction_type: str) -> None:
         """

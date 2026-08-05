@@ -78,5 +78,35 @@
                 "type": "string"
             }
         }
+    },
+    "knowledge_base": {
+        "description": "memos知识库配置(可选)：在LLM生成回复时，将相关的历史memos随笔作为知识注入上下文",
+        "type": "object",
+        "items": {
+            "enable": {
+                "description": "是否启用memos知识库注入",
+                "type": "bool"
+            },
+            "top_k": {
+                "description": "注入的最大memos条数",
+                "type": "int",
+                "hint": "默认5"
+            },
+            "max_chars": {
+                "description": "注入上下文的最大字符数",
+                "type": "int",
+                "hint": "默认2000"
+            },
+            "self_recent_limit": {
+                "description": "搜索结果不足时，补充最近memos的条数，0表示不补充",
+                "type": "int",
+                "hint": "默认0"
+            },
+            "min_query_len": {
+                "description": "触发memos搜索的最小用户消息长度",
+                "type": "int",
+                "hint": "默认3"
+            }
+        }
     }
 }
