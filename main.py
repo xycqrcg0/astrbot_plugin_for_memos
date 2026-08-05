@@ -196,6 +196,31 @@ class MyPlugin(Star):
             return parts[1].strip() if len(parts) > 1 else ""
         return text
 
+    @staticmethod
+    def _normalize_memo_id(raw: str) -> str | None:
+        """Normalize user input into a Memos resource name (memos/xxx).
+
+        Accepts: memos/123, 123, memo_id: memos/123
+        Returns: memos/123 or None if unrecognizable.
+        """
+        if not raw:
+            return None
+        s = raw.strip()
+        # 去掉复制时常见的 "memo_id:" 前缀
+        if s.lower().startswith("memo_id:"):
+            s = s[len("memo_id:"):].strip()
+        if "/" in s:
+            # 已是 memos/xxx 形式，保留最后两段（memos + id）
+            segs = [seg for seg in s.split("/") if seg]
+            if len(segs) >= 2 and segs[-2] == "memos":
+                return f"memos/{segs[-1]}"
+            if len(segs) == 1:
+                return f"memos/{segs[0]}"
+            return None
+        if s:
+            return f"memos/{s}"
+        return None
+
     def _inject_image_markdown(self, message_str: str, image_urls: list[str]) -> str:
         if not image_urls:
             return message_str
@@ -309,19 +334,12 @@ class MyPlugin(Star):
             "expires_at": time.time() + self._record_ttl * 86400,
         }
 
-    async def _build_memo_comment_context(self, message_id: str | int | None) -> str:
-        """Build context string for the bot comment LLM prompt.
+    @staticmethod
+    def _build_context_from_record(record: dict) -> str:
+        """Build context string from a memo record dict.
 
-        Reads from KV first; if the KV record is expired or missing,
-        falls back to fetching from the Memos API.
+        Shared by KV-backed and API-backed paths.
         """
-        if message_id is None:
-            return ""
-        _, record = await self._resolve_record(message_id)
-
-        if not record:
-            return ""
-
         lines: list[str] = []
         memo_content = str(record.get("content", "")).strip()
         if memo_content:
@@ -343,6 +361,20 @@ class MyPlugin(Star):
                 lines.append(f"Bot: {c}")
 
         return "\n".join(lines)
+
+    async def _build_memo_comment_context(self, message_id: str | int | None) -> str:
+        """Build context string for the bot comment LLM prompt.
+
+        Reads from KV first; if the KV record is expired or missing,
+        falls back to fetching from the Memos API.
+        """
+        if message_id is None:
+            return ""
+        _, record = await self._resolve_record(message_id)
+
+        if not record:
+            return ""
+        return self._build_context_from_record(record)
 
     # --- LLM helpers ---
 
@@ -394,6 +426,7 @@ class MyPlugin(Star):
         content: str,
         image_urls: list[str] | None = None,
         memo_context_key: str | int | None = None,
+        memo_context: str | None = None,
     ) -> AIMemosResponse:
         if not content:
             return AIMemosResponse(content="", reaction=None)
@@ -422,8 +455,9 @@ class MyPlugin(Star):
                 persona_prompt = str(persona.get("prompt", "")).strip()
 
         system_prompt = persona_prompt or None
-        memo_comment_context = await self._build_memo_comment_context(memo_context_key)
-        prompt = self._build_bot_comment_prompt(content, memo_comment_context)
+        if memo_context is None:
+            memo_context = await self._build_memo_comment_context(memo_context_key)
+        prompt = self._build_bot_comment_prompt(content, memo_context)
 
         try:
             response = await context_api.llm_generate(
@@ -916,3 +950,113 @@ class MyPlugin(Star):
             yield event.plain_result(f"tags: {', '.join(tags)}")
         else:
             yield event.plain_result("tags: ")
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("mm")
+    async def mm_command(self, event: AstrMessageEvent):
+        """通过 memo_id 对指定笔记追加评论：/mm memo_id 内容"""
+        logger.debug("mm command received: origin=%s", event.unified_msg_origin)
+        if not self.binding:
+            logger.warning("mm command rejected: plugin not bound")
+            yield event.plain_result("请先提供user_token和bot_token")
+            return
+        if not self.addr:
+            logger.warning("mm command rejected: memos addr missing")
+            yield event.plain_result("请先配置memos连接地址addr")
+            return
+
+        message_str = (event.message_str or "").strip()
+        parts = message_str.split(maxsplit=2)
+        # parts[0] 是命令本身（mm 或 /mm），去除前缀
+        if len(parts) < 3:
+            yield event.plain_result(
+                "用法：/mm <memo_id> <内容>\n"
+                "示例：/mm memos/123 这条笔记很有意思"
+            )
+            return
+
+        raw_id = parts[1].strip()
+        content_for_memo = parts[2].strip()
+        if not content_for_memo:
+            yield event.plain_result("评论内容不能为空")
+            return
+
+        # 规范化 memo_id：支持 memos/xxx、纯 id、以及带"memo_id:"前缀的复制格式
+        memo_id = self._normalize_memo_id(raw_id)
+        if not memo_id:
+            yield event.plain_result(f"无法识别的 memo_id：{raw_id}")
+            return
+
+        logger.info("mm command: memo_id=%s content_len=%s", memo_id, len(content_for_memo))
+
+        # 验证 memo 存在并拉取上下文
+        try:
+            memo = self.user_memos_manager.get_memo(memo_id)
+        except Exception as exc:
+            logger.exception("mm command: get memo failed: %s", exc)
+            yield event.plain_result(f"获取笔记失败：{exc}")
+            return
+
+        if not memo.name:
+            yield event.plain_result(f"未找到对应的笔记：{memo_id}")
+            return
+
+        # 构建评论上下文（原内容 + 历史评论）
+        record = await self._fetch_record_from_api(memo_id)
+        memo_context = self._build_context_from_record(record) if record else ""
+
+        # 提交用户评论
+        try:
+            self.user_memos_manager.commit_memo(
+                memo_name=memo_id,
+                content=content_for_memo,
+                visibility="PROTECTED",
+            )
+        except Exception as exc:
+            logger.exception("mm command: create comment failed: %s", exc)
+            yield event.plain_result(f"评论创建失败：{exc}")
+            return
+
+        # 生成 bot 回复
+        bot_comment_text = ""
+        bot_comment_reaction = ""
+        try:
+            bot_comment_result = await self._generate_bot_comment(
+                event,
+                content_for_memo,
+                memo_context=memo_context,
+            )
+            logger.debug(
+                "mm bot comment generated: content=%s reaction=%s",
+                bot_comment_result.content,
+                bot_comment_result.reaction,
+            )
+        except Exception as exc:
+            logger.exception("mm command: 生成 bot 评论失败: %s", exc)
+        else:
+            bot_comment_text = (bot_comment_result.content or "").strip()
+            bot_comment_reaction = (bot_comment_result.reaction or "").strip()
+
+        if bot_comment_text:
+            try:
+                self.bot_memos_manager.commit_memo(
+                    memo_name=memo_id,
+                    content=bot_comment_text,
+                    visibility="PROTECTED",
+                )
+            except Exception as exc:
+                logger.exception("mm command: create bot comment failed: %s", exc)
+
+        if bot_comment_reaction:
+            try:
+                self.bot_memos_manager.add_reaction(
+                    memo_name=memo_id,
+                    reaction_type=bot_comment_reaction,
+                )
+            except Exception as exc:
+                logger.exception("mm command: add bot reaction failed: %s", exc)
+
+        yield event.plain_result(f"memo_id: {memo_id}")
+        if bot_comment_text:
+            yield event.plain_result(bot_comment_text)
