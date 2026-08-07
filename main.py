@@ -216,10 +216,14 @@ class MyPlugin(Star):
             result = f"{result}\n{remaining}" if result else remaining
         return result
 
-    def _build_tag_prompt(self, content: str) -> str:
-        if "{content}" in self.tag_prompt:
-            return self.tag_prompt.replace("{content}", content)
-        return f"{self.tag_prompt}\n\n{content}"
+    def _build_tag_prompt(self, content: str, existing_tags: list[str] | None = None) -> str:
+        prompt = self.tag_prompt
+        if "{existing_tags}" in prompt:
+            tags_str = "、".join(existing_tags) if existing_tags else "（暂无）"
+            prompt = prompt.replace("{existing_tags}", tags_str)
+        if "{content}" in prompt:
+            return prompt.replace("{content}", content)
+        return f"{prompt}\n\n{content}"
 
     def _build_bot_comment_prompt(
         self,
@@ -239,16 +243,42 @@ class MyPlugin(Star):
 
     @staticmethod
     def _parse_tags(text: str) -> list[str]:
-        raw_parts = re.split(r"[,，、\n\t ]+", text.strip())
+        """Parse LLM tag output into a clean list.
+
+        Tries JSON array first; falls back to splitting on common delimiters.
+        Each tag is cleaned: stripped of #/quotes/brackets, length capped at
+        12 chars, deduplicated case-insensitively.
+        """
+        items: list[str] = []
+        raw = (text or "").strip()
+
+        # Try JSON array parse first.
+        if raw.startswith("[") or raw.startswith("```"):
+            json_text = raw
+            fenced = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", json_text)
+            if fenced:
+                json_text = fenced.group(1).strip()
+            try:
+                parsed = json.loads(json_text)
+                if isinstance(parsed, list):
+                    items = [str(x) for x in parsed if isinstance(x, str | int | float)]
+            except (ValueError, TypeError):
+                pass
+
+        # Fallback: split on common delimiters including space and #.
+        if not items:
+            items = re.split(r"[,，、\n\t #]+", raw)
+
         tags: list[str] = []
         seen: set[str] = set()
-        for item in raw_parts:
-            cleaned = item.strip().strip("#").strip("[](){}\"'`")
-            if not cleaned:
+        for item in items:
+            cleaned = item.strip().strip("[](){}\"'`").strip()
+            if not cleaned or len(cleaned) > 12:
                 continue
-            if cleaned in seen:
+            key = cleaned.lower()
+            if key in seen:
                 continue
-            seen.add(cleaned)
+            seen.add(key)
             tags.append(cleaned)
             if len(tags) >= 5:
                 break
@@ -352,6 +382,30 @@ class MyPlugin(Star):
             return ""
         return self._build_context_from_record(record)
 
+    def _fetch_recent_tags(self, limit: int = 30) -> list[str]:
+        """Fetch tags from recent memos to build a tag word bank.
+
+        Pulls recent memos via the API and aggregates their tags field,
+        returning deduplicated tags ordered by frequency (most used first).
+        """
+        try:
+            memos, _ = self.user_memos_manager.list_memos(page_size=limit)
+        except Exception:
+            logger.exception("fetch recent tags failed")
+            return []
+
+        freq: dict[str, int] = {}
+        for memo in memos:
+            for tag in memo.tags or []:
+                t = tag.strip()
+                if t:
+                    freq[t] = freq.get(t, 0) + 1
+
+        # Sort by frequency descending, then alphabetically for stability.
+        sorted_tags = sorted(freq.keys(), key=lambda t: (-freq[t], t))
+        logger.debug("fetched recent tags: count=%s", len(sorted_tags))
+        return sorted_tags[:limit]
+
     # --- LLM helpers ---
 
     async def _generate_tags(
@@ -366,7 +420,8 @@ class MyPlugin(Star):
         context_api: Any = self.context
         llm_cfg = self.config.get("llm", {})
         model_hint = llm_cfg.get("model") if isinstance(llm_cfg, dict) else None
-        prompt = self._build_tag_prompt(content)
+        existing_tags = self._fetch_recent_tags()
+        prompt = self._build_tag_prompt(content, existing_tags)
 
         provider_id = await context_api.get_current_chat_provider_id(
             event.unified_msg_origin
