@@ -1,4 +1,3 @@
-import threading
 from datetime import datetime
 from typing import Any
 
@@ -6,6 +5,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from astrbot.api import logger
+
+# Retryable transport for transient network errors.
+# Retries up to 2 times on connection/protocol errors with 0.5s backoff.
+_retry_transport = httpx.AsyncHTTPTransport(retries=2)
 
 
 class AIMemosResponse(BaseModel):
@@ -36,7 +39,7 @@ class Memo(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    content: str
+    content: str = ""
     state: str = "STATE_UNSPECIFIED"  # "STATE_UNSPECIFIED" | "NORMAL" | "ARCHIVED"
     visibility: str = "PRIVATE"  # PRIVATE, PROTECTED, PUBLIC
     tags: list[str] | None = None
@@ -45,15 +48,17 @@ class Memo(BaseModel):
     name: str | None = None  # the user defined id or uuid
     creator: str | None = None
     created_time: datetime | None = Field(
-        default=None, validation_alias="createdTime", serialization_alias="createdTime"
+        default=None, validation_alias="createTime", serialization_alias="createTime"
     )
     updated_time: datetime | None = Field(
-        default=None, validation_alias="updatedTime", serialization_alias="updatedTime"
+        default=None, validation_alias="updateTime", serialization_alias="updateTime"
     )
     relations: list[dict] | None = None
     reactions: list[MemoReaction] | None = None
     memo: str | None = None
     parent: str | None = None
+    snippet: str | None = None
+    property: dict | None = Field(default=None, alias="property")
     # ...
 
 
@@ -62,33 +67,58 @@ class ReactionRequest(BaseModel):
     reaction: MemoReaction
 
 
+class RelatedMemo(BaseModel):
+    """A memo returned by ListRelatedMemos, with its similarity score."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    memo: Memo
+    score: float = 0.0
+
+
+class MemoAttachment(BaseModel):
+    """A memo attachment (image, file, etc.)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str | None = None  # attachments/{uid}
+    filename: str = ""
+    type: str = ""  # MIME type, e.g. image/jpeg
+    size: int = 0
+    external_link: str | None = Field(
+        default=None,
+        validation_alias="externalLink",
+        serialization_alias="externalLink",
+    )
+    memo: str | None = None  # memos/{uid} parent memo reference
+
+
 class MemosManager:
     _pool: dict[str, "MemosManager"] = {}
-    _lock = threading.Lock()
     _request_timeout = httpx.Timeout(15.0, connect=5.0)
 
     def __new__(cls, token: str, base_url: str, *args, **kwargs):
-        with cls._lock:
-            pool_key = f"{token}::{base_url}"
-            if pool_key not in cls._pool:
-                instance = super().__new__(cls)
-                cls._pool[pool_key] = instance
-            return cls._pool[pool_key]
+        pool_key = f"{token}::{base_url}"
+        if pool_key not in cls._pool:
+            instance = super().__new__(cls)
+            cls._pool[pool_key] = instance
+        return cls._pool[pool_key]
 
     def __init__(self, token: str, base_url: str):
         if getattr(self, "_initialized", False):
             return
         self.token = token
-        self.client = httpx.Client(
+        self.client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {self.token}"},
             timeout=self._request_timeout,
+            transport=_retry_transport,
         )
         self._initialized = True
         logger.info("MemosManager initialized: base_url=%s", base_url)
 
-    def close(self) -> None:
-        self.client.close()
+    async def close(self) -> None:
+        await self.client.aclose()
 
     def _raise_for_response(self, response: httpx.Response, action: str) -> None:
         if response.is_success:
@@ -104,7 +134,7 @@ class MemosManager:
             f"{action} failed: status={response.status_code}, body={snippet}"
         )
 
-    def _parse_memo_response(self, response: httpx.Response, action: str) -> Memo:
+    async def _parse_memo_response(self, response: httpx.Response, action: str) -> Memo:
         self._raise_for_response(response, action)
         try:
             payload: dict[str, Any] = response.json()
@@ -116,7 +146,7 @@ class MemosManager:
             raise ValueError(f"{action} failed: missing 'name' field in response")
         return res
 
-    def _parse_memo_list_response(
+    async def _parse_memo_list_response(
         self, response: httpx.Response, action: str
     ) -> list[Memo]:
         """Parse a list-memos API response into a list of Memo objects.
@@ -142,7 +172,7 @@ class MemosManager:
             items = []
         return [Memo.model_validate(item) for item in items if isinstance(item, dict)]
 
-    def create_memo(
+    async def create_memo(
         self,
         content: str,
         state: str = "STATE_UNSPECIFIED",
@@ -180,11 +210,11 @@ class MemosManager:
             **kwargs,
         ).model_dump(exclude_none=True)
         logger.info("create memo request: %s", memo_data)
-        response = self.client.post("/memos", json=memo_data)
-        res = self._parse_memo_response(response, "create memo")
+        response = await self.client.post("/memos", json=memo_data)
+        res = await self._parse_memo_response(response, "create memo")
         return res
 
-    def commit_memo(
+    async def commit_memo(
         self,
         memo_name: str,
         content: str,
@@ -219,10 +249,10 @@ class MemosManager:
             **kwargs,
         ).model_dump(exclude_none=True)
         logger.info("commit memo request: memo_name=%s", memo_name)
-        response = self.client.post(f"/{memo_name}/comments", json=memo_data)
-        return self._parse_memo_response(response, "commit memo")
+        response = await self.client.post(f"/{memo_name}/comments", json=memo_data)
+        return await self._parse_memo_response(response, "commit memo")
 
-    def del_memo(self, memo_name: str, force: bool = False) -> None:
+    async def del_memo(self, memo_name: str, force: bool = False) -> None:
         """
         删除 memo
 
@@ -231,10 +261,10 @@ class MemosManager:
             force: if set to true, the memo will be deleted even if it has associated data.
         """
 
-        response = self.client.delete(f"/{memo_name}?force={str(force).lower()}")
+        response = await self.client.delete(f"/{memo_name}?force={str(force).lower()}")
         self._raise_for_response(response, "delete memo")
 
-    def get_memo(self, memo_name: str) -> Memo:
+    async def get_memo(self, memo_name: str) -> Memo:
         """Get a single memo by its resource name.
 
         Args:
@@ -243,10 +273,12 @@ class MemosManager:
         Returns:
             The Memo object.
         """
-        response = self.client.get(f"/{memo_name}")
-        return self._parse_memo_response(response, "get memo")
+        response = await self.client.get(f"/{memo_name}")
+        return await self._parse_memo_response(response, "get memo")
 
-    def list_memo_comments(self, memo_name: str, page_size: int = 50) -> list[Memo]:
+    async def list_memo_comments(
+        self, memo_name: str, page_size: int = 50
+    ) -> list[Memo]:
         """List comments (child memos) under a parent memo.
 
         Args:
@@ -257,14 +289,139 @@ class MemosManager:
             List of comment Memo objects.
         """
         params = {"pageSize": str(max(1, min(page_size, 1000)))}
-        response = self.client.get(f"/{memo_name}/comments", params=params)
-        comments = self._parse_memo_list_response(response, "list memo comments")
+        response = await self.client.get(f"/{memo_name}/comments", params=params)
+        comments = await self._parse_memo_list_response(response, "list memo comments")
         logger.debug(
             "list memo comments: memo_name=%s count=%s", memo_name, len(comments)
         )
         return comments
 
-    def list_memos(
+    async def list_related_memos(
+        self, memo_name: str, limit: int = 5, min_score: float = 0.0
+    ) -> list[RelatedMemo]:
+        """List semantically similar memos via the Memos vector search API.
+
+        Calls ``GET /api/v1/{name=memos/*}/related``. Returns an empty list
+        when vector search is not enabled (UNIMPLEMENTED) or on any error,
+        so callers can treat this as best-effort context enrichment.
+
+        Args:
+            memo_name: memo resource name (memos/xxx).
+            limit: Maximum number of related memos to return.
+            min_score: Minimum similarity score (0.0-1.0). Results below
+                this are filtered out by the server. Defaults to the
+                server-configured ``vector-min-score`` (typically 0.40).
+                Pass 0.0 to use the server default.
+
+        Returns:
+            List of RelatedMemo objects (memo + score), ordered by similarity.
+        """
+        params: dict[str, str] = {"limit": str(max(1, min(limit, 50)))}
+        if min_score > 0:
+            params["minScore"] = f"{min_score:.2f}"
+        try:
+            response = await self.client.get(f"/{memo_name}/related", params=params)
+        except Exception:
+            logger.debug("list related memos request failed: memo_name=%s", memo_name)
+            return []
+
+        if not response.is_success:
+            logger.debug(
+                "list related memos non-2xx: memo_name=%s status=%s body=%s",
+                memo_name,
+                response.status_code,
+                (response.text or "")[:200],
+            )
+            return []
+
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            logger.debug("list related memos invalid JSON: memo_name=%s", memo_name)
+            return []
+
+        if not isinstance(payload, dict):
+            return []
+
+        raw_memos = payload.get("memos") or []
+        raw_scores = payload.get("scores") or []
+        results: list[RelatedMemo] = []
+        for idx, item in enumerate(raw_memos):
+            if not isinstance(item, dict):
+                continue
+            try:
+                memo = Memo.model_validate(item)
+            except Exception:
+                logger.debug("skip unparseable related memo: idx=%s", idx)
+                continue
+            score = 0.0
+            if idx < len(raw_scores):
+                try:
+                    score = float(raw_scores[idx])
+                except (TypeError, ValueError):
+                    score = 0.0
+            results.append(RelatedMemo(memo=memo, score=score))
+
+        logger.debug(
+            "list related memos: memo_name=%s count=%s", memo_name, len(results)
+        )
+        return results
+
+    async def list_memo_attachments(self, memo_name: str) -> list[MemoAttachment]:
+        """List attachments for a memo via the Memos API.
+
+        Calls ``GET /api/v1/{name=memos/*}/attachments``.
+
+        Args:
+            memo_name: memo resource name (memos/xxx).
+
+        Returns:
+            List of MemoAttachment objects (may be empty).
+        """
+        try:
+            response = await self.client.get(f"/{memo_name}/attachments")
+        except Exception:
+            logger.debug(
+                "list memo attachments request failed: memo_name=%s", memo_name
+            )
+            return []
+
+        if not response.is_success:
+            logger.debug(
+                "list memo attachments non-2xx: memo_name=%s status=%s",
+                memo_name,
+                response.status_code,
+            )
+            return []
+
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            return []
+
+        if isinstance(payload, dict):
+            items = payload.get("attachments", [])
+        elif isinstance(payload, list):
+            items = payload
+        else:
+            items = []
+
+        results: list[MemoAttachment] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                results.append(MemoAttachment.model_validate(item))
+            except Exception:
+                logger.debug("skip unparseable attachment")
+        logger.debug(
+            "list memo attachments: memo_name=%s count=%s",
+            memo_name,
+            len(results),
+        )
+        return results
+
+    async def list_memos(
         self,
         page_size: int = 50,
         page_token: str | None = None,
@@ -294,8 +451,8 @@ class MemosManager:
             params["pageToken"] = page_token
         if filter:
             params["filter"] = filter
-        response = self.client.get("/memos", params=params)
-        memos = self._parse_memo_list_response(response, "list memos")
+        response = await self.client.get("/memos", params=params)
+        memos = await self._parse_memo_list_response(response, "list memos")
         next_token: str | None = None
         try:
             payload: Any = response.json()
@@ -306,7 +463,7 @@ class MemosManager:
         logger.debug("list memos: count=%s next_token=%s", len(memos), next_token)
         return memos, next_token
 
-    def search_memos(self, keyword: str, page_size: int = 20) -> list[Memo]:
+    async def search_memos(self, keyword: str, page_size: int = 20) -> list[Memo]:
         """Search memos by content keyword using the Memos CEL filter.
 
         Args:
@@ -322,11 +479,11 @@ class MemosManager:
         # Escape double quotes inside the keyword for CEL string literal.
         escaped = keyword.replace("\\", "\\\\").replace('"', '\\"')
         filter_expr = f'content.contains("{escaped}")'
-        memos, _ = self.list_memos(page_size=page_size, filter=filter_expr)
+        memos, _ = await self.list_memos(page_size=page_size, filter=filter_expr)
         logger.debug("search memos: keyword=%s count=%s", keyword, len(memos))
         return memos
 
-    def add_reaction(self, memo_name: str, reaction_type: str) -> None:
+    async def add_reaction(self, memo_name: str, reaction_type: str) -> None:
         """
         为 memo 添加 reaction
 
@@ -344,13 +501,13 @@ class MemosManager:
         ).model_dump(exclude_none=True)
         logger.info("add reaction request: memo_name=%s", memo_name)
 
-        response = self.client.post(
+        response = await self.client.post(
             f"/{memo_name}/reactions",
             json=reaction,
         )
         self._raise_for_response(response, "add reaction")
 
-    def del_reaction(self, memo, reaction: str) -> None:
+    async def del_reaction(self, memo, reaction: str) -> None:
         """
         删除 memo 的 reaction
 
@@ -358,12 +515,12 @@ class MemosManager:
             reaction: reaction id
         """
 
-        response = self.client.delete(
+        response = await self.client.delete(
             f"/{memo}/reactions/{reaction}",
         )
         self._raise_for_response(response, "delete reaction")
 
-    def commit_attachment(
+    async def commit_attachment(
         self,
         filename: str,
         mime_type: str,
@@ -400,7 +557,7 @@ class MemosManager:
             memo_name,
             filename,
         )
-        response = self.client.post(
+        response = await self.client.post(
             "/attachments",
             json=attachment_data,
         )

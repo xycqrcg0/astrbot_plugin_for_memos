@@ -2,24 +2,26 @@ import json
 import mimetypes
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 from data.plugins.astrbot_plugin_for_memos.memos import (
     AIMemosResponse,
     Memo,
     MemosManager,
+    RelatedMemo,
 )
 from data.plugins.astrbot_plugin_for_memos.prompt import (
     bot_comment_prompt_template,
+    related_memos_context_header,
     tag_prompt_template,
 )
-from data.plugins.astrbot_plugin_for_memos.rich_content import MemoRichContentBuilder
 
 
 @register("for_memos", "wumi", "memos交互", "0.0.1")
@@ -30,6 +32,8 @@ class MyPlugin(Star):
         memos_cfg = self.config.get("memos_config", {})
 
         self.addr = memos_cfg.get("addr")
+        # Root URL for file serving (strip /api/v1 suffix).
+        self.memos_base_url = self.addr.rsplit("/api/v1", 1)[0] if self.addr else ""
 
         user_token = memos_cfg.get("user_token")
         bot_token = memos_cfg.get("bot_token")
@@ -57,7 +61,25 @@ class MyPlugin(Star):
         self.bot_comment_model = (
             llm_cfg.get("bot_comment_model") if isinstance(llm_cfg, dict) else None
         )
-        self.rich_content_builder = MemoRichContentBuilder(self.config.get("storage"))
+        related_limit_raw = (
+            llm_cfg.get("related_memos_limit", 3) if isinstance(llm_cfg, dict) else 3
+        )
+        self.related_memos_limit: int = (
+            int(related_limit_raw)
+            if isinstance(related_limit_raw, (int, float)) and related_limit_raw > 0
+            else 0
+        )
+        debug_related = (
+            llm_cfg.get("debug_related_memos", False)
+            if isinstance(llm_cfg, dict)
+            else False
+        )
+        self.debug_related_memos: bool = bool(debug_related)
+        self.image_caption_provider_id = (
+            llm_cfg.get("image_caption_provider_id")
+            if isinstance(llm_cfg, dict)
+            else None
+        )
 
         ttl_days = self.config.get("memos_config", {}).get("record_ttl_days", 7)
         self._record_ttl: int = (
@@ -184,7 +206,7 @@ class MyPlugin(Star):
         s = raw.strip()
         # 去掉复制时常见的 "memo_id:" 前缀
         if s.lower().startswith("memo_id:"):
-            s = s[len("memo_id:"):].strip()
+            s = s[len("memo_id:") :].strip()
         if "/" in s:
             # 已是 memos/xxx 形式，保留最后两段（memos + id）
             segs = [seg for seg in s.split("/") if seg]
@@ -197,26 +219,9 @@ class MyPlugin(Star):
             return f"memos/{s}"
         return None
 
-    def _inject_image_markdown(self, message_str: str, image_urls: list[str]) -> str:
-        if not image_urls:
-            return message_str
-        if not message_str:
-            return "\n".join(f"![]({url})" for url in image_urls)
-
-        result = message_str
-        used = 0
-        for url in image_urls:
-            if "[图片]" not in result:
-                break
-            result = result.replace("[图片]", f"![]({url})", 1)
-            used += 1
-
-        if used < len(image_urls):
-            remaining = "\n".join(f"![]({url})" for url in image_urls[used:])
-            result = f"{result}\n{remaining}" if result else remaining
-        return result
-
-    def _build_tag_prompt(self, content: str, existing_tags: list[str] | None = None) -> str:
+    def _build_tag_prompt(
+        self, content: str, existing_tags: list[str] | None = None
+    ) -> str:
         prompt = self.tag_prompt
         if "{existing_tags}" in prompt:
             tags_str = "、".join(existing_tags) if existing_tags else "（暂无）"
@@ -229,16 +234,23 @@ class MyPlugin(Star):
         self,
         content: str,
         memo_comment_context: str | None = None,
+        related_context: str | None = None,
     ) -> str:
         if "{content}" in bot_comment_prompt_template:
             base_prompt = bot_comment_prompt_template.replace("{content}", content)
         else:
             base_prompt = f"{bot_comment_prompt_template}\n\n{content}"
 
-        if not memo_comment_context:
+        context_parts: list[str] = []
+        if memo_comment_context:
+            context_parts.append(memo_comment_context)
+        if related_context:
+            context_parts.append(related_context)
+        if not context_parts:
             return base_prompt
 
-        context_prefix = f"context: \n\n{memo_comment_context}\n\n"
+        joined = "\n\n".join(context_parts)
+        context_prefix = f"context: \n\n{joined}\n\n"
         return f"{context_prefix}{base_prompt}"
 
     @staticmethod
@@ -285,11 +297,7 @@ class MyPlugin(Star):
         return tags
 
     @staticmethod
-    def _collect_image_urls_for_llm(
-        images: list[Comp.Image], uploaded_image_urls: list[str]
-    ) -> list[str]:
-        if uploaded_image_urls:
-            return uploaded_image_urls
+    def _collect_image_urls_for_llm(images: list[Comp.Image]) -> list[str]:
         urls: list[str] = []
         for image in images:
             source = (image.url or image.file or image.path or "").strip()
@@ -298,45 +306,54 @@ class MyPlugin(Star):
         return urls
 
     async def _fetch_record_from_api(self, memo_id: str) -> dict | None:
-        """Fetch memo content and comments from Memos API as a fallback.
+        """Fetch memo content and comments from Memos API.
 
-        Used when the KV record has expired or is missing but the memo
-        still exists on the Memos instance.
-
-        Args:
-            memo_id: The memo resource name (memos/xxx).
-
-        Returns:
-            A record dict mirroring the KV structure, or None on failure.
+        Uses the user manager for the memo + all comments, and the bot manager
+        to identify which comments are the bot's. Falls back to treating all
+        comments as user comments if the bot manager is unavailable or the
+        comment lists can't be compared.
         """
         try:
-            memo = self.user_memos_manager.get_memo(memo_id)
+            memo = await self.user_memos_manager.get_memo(memo_id)
         except Exception:
             logger.exception("fetch memo from API failed: memo_id=%s", memo_id)
             return None
 
-        user_comments: list[str] = []
-        bot_comments: list[str] = []
+        # Fetch all comments via user manager.
         try:
-            comments = self.user_memos_manager.list_memo_comments(memo_id)
+            all_comments = await self.user_memos_manager.list_memo_comments(memo_id)
         except Exception:
             logger.exception("list memo comments from API failed: memo_id=%s", memo_id)
-            comments = []
+            all_comments = []
 
-        for c in comments:
+        # Fetch bot's comments via bot manager to distinguish roles.
+        bot_comment_texts: set[str] = set()
+        if self.binding:
+            try:
+                bot_comments = await self.bot_memos_manager.list_memo_comments(memo_id)
+                for c in bot_comments:
+                    text = (c.content or "").strip()
+                    if text:
+                        bot_comment_texts.add(text)
+            except Exception:
+                logger.debug("list bot comments failed, treating all as user")
+
+        user_comments: list[str] = []
+        bot_comments_list: list[str] = []
+        for c in all_comments:
             text = (c.content or "").strip()
             if not text:
                 continue
-            # Bot vs user comments can't be reliably distinguished from the
-            # API alone (creator IDs differ by token). Store all as
-            # user_comments; the KV path is authoritative for role tracking.
-            user_comments.append(text)
+            if text in bot_comment_texts:
+                bot_comments_list.append(text)
+            else:
+                user_comments.append(text)
 
         return {
             "memo_id": memo_id,
             "content": memo.content or "",
             "user_comments": user_comments,
-            "bot_comments": bot_comments,
+            "bot_comments": bot_comments_list,
             "expires_at": time.time() + self._record_ttl * 86400,
         }
 
@@ -382,14 +399,214 @@ class MyPlugin(Star):
             return ""
         return self._build_context_from_record(record)
 
-    def _fetch_recent_tags(self, limit: int = 30) -> list[str]:
+    async def _fetch_related_memo_comments(
+        self, memo_name: str | None
+    ) -> list[tuple[str, str]]:
+        """Fetch comments for a related memo, with their creator.
+
+        Best-effort: returns [] on any error.
+
+        Args:
+            memo_name: The memo resource name (memos/xxx).
+
+        Returns:
+            List of (creator, content) tuples, content stripped and non-empty.
+        """
+        if not memo_name or not self.binding:
+            return []
+        try:
+            comments = await self.user_memos_manager.list_memo_comments(memo_name)
+        except Exception:
+            logger.debug("fetch related memo comments failed: memo_name=%s", memo_name)
+            return []
+        result: list[tuple[str, str]] = []
+        for c in comments:
+            t = (c.content or "").strip()
+            if t:
+                creator = (c.creator or "").strip()
+                result.append((creator, t))
+        return result
+
+    async def _fetch_related_memo_attachments(self, memo_name: str | None) -> list[str]:
+        """Fetch image attachment URLs for a related memo.
+
+        Calls ListMemoAttachments and builds accessible image URLs.
+        Only returns attachments whose MIME type starts with ``image/``.
+
+        For LOCAL/S3 storage, the URL is constructed as
+        ``{memos_base_url}/file/attachments/{uid}/{filename}``.
+        For EXTERNAL storage, the attachment's ``external_link`` is used
+        directly.
+
+        Best-effort: returns [] on any error.
+
+        Args:
+            memo_name: The memo resource name (memos/xxx).
+
+        Returns:
+            List of image URLs (may be empty).
+        """
+        if not memo_name or not self.binding:
+            return []
+        try:
+            attachments = await self.user_memos_manager.list_memo_attachments(memo_name)
+        except Exception:
+            logger.debug(
+                "fetch related memo attachments failed: memo_name=%s", memo_name
+            )
+            return []
+        urls: list[str] = []
+        for att in attachments:
+            if not att.type.startswith("image/"):
+                continue
+            if att.external_link:
+                urls.append(att.external_link)
+                continue
+            # Build file URL: {base}/file/attachments/{uid}/{filename}
+            att_uid = ""
+            if att.name and "/" in att.name:
+                att_uid = att.name.rsplit("/", 1)[-1]
+            if att_uid and att.filename:
+                url = f"{self.memos_base_url}/file/attachments/{att_uid}/{att.filename}"
+                urls.append(url)
+        return urls
+
+    async def _fetch_related_memos_context(
+        self, memo_id: str | None
+    ) -> tuple[str, list[RelatedMemo], list[str]]:
+        """Fetch semantically related memos and format them as context.
+
+        Calls the Memos ListRelatedMemos API (vector semantic search) to find
+        diary entries similar to the given memo, then formats them as a
+        context string for the bot comment LLM prompt.
+
+        Best-effort: returns ("", []) on any error or when vector search is
+        disabled (UNIMPLEMENTED) on the Memos server.
+
+        Args:
+            memo_id: The memo resource name (memos/xxx), or None.
+
+        Returns:
+            (context_string, related_list, image_urls) — context for the
+            LLM prompt, the raw RelatedMemo list for debugging, and image
+            URLs from related memo attachments for multimodal input.
+        """
+        if not memo_id or self.related_memos_limit <= 0 or not self.binding:
+            return "", [], []
+        try:
+            related = await self.user_memos_manager.list_related_memos(
+                memo_id, limit=self.related_memos_limit
+            )
+        except Exception:
+            logger.debug("fetch related memos failed: memo_id=%s", memo_id)
+            return "", [], []
+        if not related:
+            return "", [], []
+        lines: list[str] = [related_memos_context_header]
+        all_image_urls: list[str] = []
+        for rm in related:
+            text = (rm.memo.content or "").strip()
+            if not text:
+                continue
+            score_pct = f"{rm.score * 100:.0f}%" if rm.score > 0 else "N/A"
+            date_str = (
+                rm.memo.created_time.strftime("%Y-%m-%d")
+                if rm.memo.created_time
+                else ""
+            )
+            date_prefix = f"[{date_str}] " if date_str else ""
+            tag_str = ""
+            tags = rm.memo.tags or []
+            if tags:
+                tag_str = f" [#{' #'.join(tags)}]"
+            entry = f"- {date_prefix}[{score_pct}]{tag_str} {text}"
+            # Fetch image attachments and add URL markers to context.
+            image_urls = await self._fetch_related_memo_attachments(rm.memo.name)
+            if image_urls:
+                all_image_urls.extend(image_urls)
+                img_markers = " ".join(f"[图片: {u}]" for u in image_urls)
+                entry += f"\n  {img_markers}"
+            # Fetch comments to enrich context with discussion history.
+            # Format matches the runner's embedding format: [username] content
+            comments = await self._fetch_related_memo_comments(rm.memo.name)
+            if comments:
+                comment_lines = [
+                    f"  [{creator}] {content}" if creator else f"  {content}"
+                    for creator, content in comments
+                ]
+                entry += "\n" + "\n".join(comment_lines)
+            lines.append(entry)
+        if len(lines) <= 1:
+            return "", related, all_image_urls
+        return "\n".join(lines), related, all_image_urls
+
+    async def _send_related_memos_debug(
+        self, event: AstrMessageEvent, related: list[RelatedMemo]
+    ) -> None:
+        """Send related memos as a forwarded message for debugging.
+
+        Each related memo becomes a node in a forwarded message, showing
+        the similarity score and content. Only fires when
+        ``debug_related_memos`` is enabled in config.
+        """
+        nodes: list[Comp.Node] = []
+        bot_id = event.get_self_id() or "0"
+        for rm in related:
+            text = (rm.memo.content or "").strip()
+            if not text:
+                continue
+            score_pct = f"{rm.score * 100:.0f}%" if rm.score > 0 else "N/A"
+            parts = [f"[相似度 {score_pct}]"]
+            date_str = (
+                rm.memo.created_time.strftime("%Y-%m-%d %H:%M")
+                if rm.memo.created_time
+                else ""
+            )
+            if date_str:
+                parts.append(f"[{date_str}]")
+            creator = rm.memo.creator or ""
+            if creator:
+                parts.append(creator)
+            tags = rm.memo.tags or []
+            if tags:
+                parts.append(f"#{' #'.join(tags)}")
+            header = " ".join(parts)
+            body_parts = [f"{header}\n{text}"]
+            comments = await self._fetch_related_memo_comments(rm.memo.name)
+            if comments:
+                comment_text = "\n".join(
+                    f"  [{creator}] {content}" if creator else f"  {content}"
+                    for creator, content in comments
+                )
+                body_parts.append(comment_text)
+            # Build node content: text + images
+            node_content: list[Comp.Plain | Comp.Image] = [
+                Comp.Plain(text="\n".join(body_parts))
+            ]
+            image_urls = await self._fetch_related_memo_attachments(rm.memo.name)
+            for url in image_urls:
+                node_content.append(Comp.Image(url=url))
+            node = Comp.Node(
+                uin=bot_id,
+                name="Memos Debug",
+                content=node_content,
+            )
+            nodes.append(node)
+        if not nodes:
+            return
+        try:
+            await event.send(MessageChain(chain=[Comp.Nodes(nodes=nodes)]))
+        except Exception:
+            logger.debug("send related memos debug forward failed")
+
+    async def _fetch_recent_tags(self, limit: int = 30) -> list[str]:
         """Fetch tags from recent memos to build a tag word bank.
 
         Pulls recent memos via the API and aggregates their tags field,
         returning deduplicated tags ordered by frequency (most used first).
         """
         try:
-            memos, _ = self.user_memos_manager.list_memos(page_size=limit)
+            memos, _ = await self.user_memos_manager.list_memos(page_size=limit)
         except Exception:
             logger.exception("fetch recent tags failed")
             return []
@@ -420,7 +637,7 @@ class MyPlugin(Star):
         context_api: Any = self.context
         llm_cfg = self.config.get("llm", {})
         model_hint = llm_cfg.get("model") if isinstance(llm_cfg, dict) else None
-        existing_tags = self._fetch_recent_tags()
+        existing_tags = await self._fetch_recent_tags()
         prompt = self._build_tag_prompt(content, existing_tags)
 
         provider_id = await context_api.get_current_chat_provider_id(
@@ -451,6 +668,52 @@ class MyPlugin(Star):
             )
         return self._parse_tags(response.completion_text)
 
+    @staticmethod
+    def _provider_supports_image(provider: Any) -> bool:
+        """Check if a provider supports image input.
+
+        Uses the same logic as astrbot.core: if ``modalities`` is unset or
+        empty (backward compat), assume image support. Otherwise check if
+        ``"image"`` is in the modalities list.
+        """
+        if provider is None:
+            return False
+        modalities = provider.provider_config.get("modalities", None)
+        if modalities == [] or modalities is None:
+            return True
+        return isinstance(modalities, list) and "image" in modalities
+
+    async def _generate_image_captions(
+        self, image_urls: list[str], caption_provider_id: str
+    ) -> list[str]:
+        """Generate text descriptions for images using a caption provider.
+
+        Uses the configured caption provider to describe each image, so
+        non-multimodal bot comment providers can still "see" image content.
+        Best-effort: returns [] on any error.
+        """
+        context_api: Any = self.context
+        provider = context_api.get_provider_by_id(caption_provider_id)
+        if not provider:
+            logger.warning("image caption provider not found: %s", caption_provider_id)
+            return []
+        prompt = "Please describe the image using Chinese."
+        captions: list[str] = []
+        for url in image_urls:
+            try:
+                response = await provider.text_chat(
+                    prompt=prompt,
+                    session_id=uuid.uuid4().hex,
+                    image_urls=[url],
+                    persist=False,
+                )
+                text = (response.completion_text or "").strip()
+                if text:
+                    captions.append(text)
+            except Exception:
+                logger.debug("image caption failed for url=%s", url)
+        return captions
+
     async def _generate_bot_comment(
         self,
         event: AstrMessageEvent,
@@ -458,6 +721,7 @@ class MyPlugin(Star):
         image_urls: list[str] | None = None,
         memo_context_key: str | int | None = None,
         memo_context: str | None = None,
+        memo_id: str | None = None,
     ) -> AIMemosResponse:
         if not content:
             return AIMemosResponse(content="", reaction=None)
@@ -488,18 +752,54 @@ class MyPlugin(Star):
         system_prompt = persona_prompt or None
         if memo_context is None:
             memo_context = await self._build_memo_comment_context(memo_context_key)
-        prompt = self._build_bot_comment_prompt(content, memo_context)
+        (
+            related_context,
+            related_list,
+            related_image_urls,
+        ) = await self._fetch_related_memos_context(memo_id)
+        if self.debug_related_memos and related_list:
+            await self._send_related_memos_debug(event, related_list)
+
+        # Collect all image URLs: user-provided + related memo attachments.
+        all_image_urls = list(image_urls or [])
+        all_image_urls.extend(related_image_urls)
+
+        # Determine multimodal capability of the bot comment provider.
+        provider = context_api.get_provider_by_id(provider_id)
+        provider_supports_image = self._provider_supports_image(provider)
+
+        if all_image_urls and not provider_supports_image:
+            # Provider can't handle images — use caption provider if configured.
+            caption_provider_id = self.image_caption_provider_id
+            if caption_provider_id:
+                captions = await self._generate_image_captions(
+                    all_image_urls, caption_provider_id
+                )
+                if captions:
+                    caption_text = "\n".join(f"[图片描述: {c}]" for c in captions)
+                    related_context = related_context + "\n" + caption_text
+                all_image_urls = []  # consumed via captions
+            else:
+                # No caption provider — drop images, text-only.
+                logger.debug(
+                    "bot comment provider does not support images and no "
+                    "image_caption_provider_id configured; dropping %s images",
+                    len(all_image_urls),
+                )
+                all_image_urls = []
+
+        prompt = self._build_bot_comment_prompt(content, memo_context, related_context)
 
         try:
             response = await context_api.llm_generate(
                 chat_provider_id=provider_id,
                 prompt=prompt,
-                image_urls=image_urls or None,
+                image_urls=all_image_urls or None,
                 system_prompt=system_prompt,
                 **llm_kwargs,
             )
         except Exception:
-            if not image_urls:
+            if not all_image_urls:
                 raise
             response = await context_api.llm_generate(
                 chat_provider_id=provider_id,
@@ -534,13 +834,6 @@ class MyPlugin(Star):
     def _extract_images(self, event: AstrMessageEvent) -> list[Comp.Image]:
         return [c for c in event.get_messages() if isinstance(c, Comp.Image)]
 
-    def _has_valid_storage_config(self) -> bool:
-        storage = self.config.get("storage")
-        if not isinstance(storage, dict):
-            return False
-        required = ("endpoint", "access_key", "secret_key", "bucket")
-        return all(str(storage.get(key, "")).strip() for key in required)
-
     @staticmethod
     def _guess_image_ext(image: Comp.Image) -> str:
         source = (image.url or image.file or image.path or "").strip()
@@ -559,7 +852,7 @@ class MyPlugin(Star):
             try:
                 ext = self._guess_image_ext(image)
                 mime_type = mimetypes.types_map.get(ext, "image/jpeg")
-                self.user_memos_manager.commit_attachment(
+                await self.user_memos_manager.commit_attachment(
                     filename=f"image_{idx}{ext}",
                     mime_type=mime_type,
                     content=await image.convert_to_base64(),
@@ -597,18 +890,6 @@ class MyPlugin(Star):
 
         message_str = (event.message_str or "").strip()
         images = self._extract_images(event)
-        use_storage = self._has_valid_storage_config()
-
-        uploaded_image_urls: list[str] = []
-        if use_storage:
-            try:
-                uploaded_image_urls = await self.rich_content_builder.upload_images(
-                    event
-                )
-            except Exception as exc:
-                logger.exception("rich content image upload failed: %s", exc)
-                yield event.plain_result(f"图片上传失败：{exc}")
-                return
 
         if not message_str and not images:
             yield event.plain_result("空白memos")
@@ -619,11 +900,6 @@ class MyPlugin(Star):
         if not content_for_memo and not images:
             yield event.plain_result("空白memos")
             return
-
-        if use_storage:
-            content_for_memo = self._inject_image_markdown(
-                content_for_memo, uploaded_image_urls
-            )
 
         # 检查是否引用了之前的 /m 命令消息
         reply = next(
@@ -647,9 +923,11 @@ class MyPlugin(Star):
                         await self._save_record(
                             reply_id, memo_id, record.get("content", "")
                         )
-                        # Re-apply the saved comments.
+                        # Re-apply the saved comments (user + bot).
                         for c in record.get("user_comments", []):
                             await self._append_comment(reply_id, record, c)
+                        for c in record.get("bot_comments", []):
+                            await self._append_comment(reply_id, record, c, is_bot=True)
 
                 if record is None:
                     yield event.plain_result(
@@ -660,7 +938,7 @@ class MyPlugin(Star):
             target_memo_id = record["memo_id"]
             logger.debug("creating comment memo: target_memo_id=%s", target_memo_id)
             try:
-                comment_memo = self.user_memos_manager.commit_memo(
+                comment_memo = await self.user_memos_manager.commit_memo(
                     memo_name=target_memo_id,
                     content=content_for_memo,
                     visibility="PROTECTED",
@@ -677,7 +955,7 @@ class MyPlugin(Star):
                 self._memo_id_key(event.message_obj.message_id), target_memo_id
             )
 
-            if not use_storage and images:
+            if images:
                 comment_id = getattr(comment_memo, "name", None)
                 if isinstance(comment_id, str) and comment_id.strip():
                     success, failed = await self._upload_image_attachments(
@@ -694,20 +972,21 @@ class MyPlugin(Star):
                 bot_comment_result = await self._generate_bot_comment(
                     event,
                     content_for_memo,
-                    image_urls=self._collect_image_urls_for_llm(
-                        images, uploaded_image_urls
-                    ),
+                    image_urls=self._collect_image_urls_for_llm(images),
                     memo_context_key=primary_id,
+                    memo_id=target_memo_id,
                 )
             except Exception as exc:
                 logger.exception("生成 bot 评论失败: %s", exc)
                 bot_comment_text = ""
+                bot_comment_reaction = ""
             else:
                 bot_comment_text = (bot_comment_result.content or "").strip()
+                bot_comment_reaction = (bot_comment_result.reaction or "").strip()
 
             if bot_comment_text:
                 try:
-                    self.bot_memos_manager.commit_memo(
+                    await self.bot_memos_manager.commit_memo(
                         memo_name=target_memo_id,
                         content=bot_comment_text,
                         visibility="PROTECTED",
@@ -719,6 +998,15 @@ class MyPlugin(Star):
                     primary_id, record, bot_comment_text, is_bot=True
                 )
 
+            if bot_comment_reaction:
+                try:
+                    await self.bot_memos_manager.add_reaction(
+                        memo_name=target_memo_id,
+                        reaction_type=bot_comment_reaction,
+                    )
+                except Exception as exc:
+                    logger.exception("add bot reaction for reply failed: %s", exc)
+
             yield event.plain_result(f"memo_id: {target_memo_id}")
             if bot_comment_text:
                 yield event.plain_result(bot_comment_text)
@@ -727,9 +1015,7 @@ class MyPlugin(Star):
 
         tags: list[str] | None = None
         try:
-            tag_image_urls = self._collect_image_urls_for_llm(
-                images, uploaded_image_urls
-            )
+            tag_image_urls = self._collect_image_urls_for_llm(images)
             generated_tags = await self._generate_tags(
                 event,
                 content_for_memo,
@@ -741,7 +1027,7 @@ class MyPlugin(Star):
             tags = None
 
         try:
-            created_memo = self.user_memos_manager.create_memo(
+            created_memo = await self.user_memos_manager.create_memo(
                 content=content_for_memo,
                 tags=tags,
                 visibility="PROTECTED",
@@ -760,7 +1046,7 @@ class MyPlugin(Star):
         await self._save_record(cmd_message_id, created_memo.name, content_for_memo)
         await self.put_kv_data(self._memo_id_key(cmd_message_id), created_memo.name)
 
-        if not use_storage and images:
+        if images:
             success, failed = await self._upload_image_attachments(
                 images, created_memo.name
             )
@@ -775,10 +1061,9 @@ class MyPlugin(Star):
             bot_comment_result = await self._generate_bot_comment(
                 event,
                 content_for_memo,
-                image_urls=self._collect_image_urls_for_llm(
-                    images, uploaded_image_urls
-                ),
+                image_urls=self._collect_image_urls_for_llm(images),
                 memo_context_key=cmd_message_id,
+                memo_id=created_memo.name,
             )
             logger.debug(
                 "bot comment generated: content=%s reaction=%s",
@@ -795,7 +1080,7 @@ class MyPlugin(Star):
 
         if bot_comment_text:
             try:
-                self.bot_memos_manager.commit_memo(
+                await self.bot_memos_manager.commit_memo(
                     memo_name=created_memo.name,
                     content=bot_comment_text,
                     visibility="PROTECTED",
@@ -811,7 +1096,7 @@ class MyPlugin(Star):
 
         if bot_comment_reaction:
             try:
-                self.bot_memos_manager.add_reaction(
+                await self.bot_memos_manager.add_reaction(
                     memo_name=created_memo.name,
                     reaction_type=bot_comment_reaction,
                 )
@@ -844,48 +1129,53 @@ class MyPlugin(Star):
             return
 
         message_str = (event.message_str or "").strip()
+        images = self._extract_images(event)
+
         parts = message_str.split(maxsplit=2)
-        # parts[0] 是命令本身（mm 或 /mm），去除前缀
-        if len(parts) < 3:
+        if len(parts) < 3 and not images:
             yield event.plain_result(
-                "用法：/mm <memo_id> <内容>\n"
-                "示例：/mm memos/123 这条笔记很有意思"
+                "用法：/mm <memo_id> <内容>\n示例：/mm memos/123 这条笔记很有意思"
             )
             return
 
-        raw_id = parts[1].strip()
-        content_for_memo = parts[2].strip()
-        if not content_for_memo:
-            yield event.plain_result("评论内容不能为空")
+        # 有图片但无文本时，memo_id 至少要存在
+        if len(parts) < 2:
+            yield event.plain_result(
+                "用法：/mm <memo_id> <内容>\n示例：/mm memos/123 这条笔记很有意思"
+            )
             return
 
-        # 规范化 memo_id：支持 memos/xxx、纯 id、以及带"memo_id:"前缀的复制格式
+        raw_id = parts[1].strip() if len(parts) >= 2 else ""
+        content_for_memo = parts[2].strip() if len(parts) >= 3 else ""
+
+        # 规范化 memo_id
         memo_id = self._normalize_memo_id(raw_id)
         if not memo_id:
             yield event.plain_result(f"无法识别的 memo_id：{raw_id}")
             return
 
-        logger.info("mm command: memo_id=%s content_len=%s", memo_id, len(content_for_memo))
-
-        # 验证 memo 存在并拉取上下文
-        try:
-            memo = self.user_memos_manager.get_memo(memo_id)
-        except Exception as exc:
-            logger.exception("mm command: get memo failed: %s", exc)
-            yield event.plain_result(f"获取笔记失败：{exc}")
+        if not content_for_memo and not images:
+            yield event.plain_result("评论内容不能为空")
             return
 
-        if not memo.name:
+        logger.info(
+            "mm command: memo_id=%s content_len=%s images=%s",
+            memo_id,
+            len(content_for_memo),
+            len(images),
+        )
+
+        # 拉取 memo + 评论上下文（一次 API 调用）
+        record = await self._fetch_record_from_api(memo_id)
+        if record is None:
             yield event.plain_result(f"未找到对应的笔记：{memo_id}")
             return
-
-        # 构建评论上下文（原内容 + 历史评论）
-        record = await self._fetch_record_from_api(memo_id)
-        memo_context = self._build_context_from_record(record) if record else ""
+        memo_context = self._build_context_from_record(record)
 
         # 提交用户评论
+        comment_memo = None
         try:
-            self.user_memos_manager.commit_memo(
+            comment_memo = await self.user_memos_manager.commit_memo(
                 memo_name=memo_id,
                 content=content_for_memo,
                 visibility="PROTECTED",
@@ -895,14 +1185,38 @@ class MyPlugin(Star):
             yield event.plain_result(f"评论创建失败：{exc}")
             return
 
+        # 上传图片附件到 memos（非 storage 模式），关联到评论
+        if images:
+            comment_id = getattr(comment_memo, "name", None) if comment_memo else None
+            target_attachment_id = (
+                comment_id.strip()
+                if isinstance(comment_id, str) and comment_id.strip()
+                else memo_id
+            )
+            try:
+                success, failed = await self._upload_image_attachments(
+                    images, target_attachment_id
+                )
+                if failed:
+                    logger.warning(
+                        "mm command: image upload partial fail: ok=%s fail=%s",
+                        success,
+                        failed,
+                    )
+            except Exception as exc:
+                logger.exception("mm command: image upload failed: %s", exc)
+
         # 生成 bot 回复
         bot_comment_text = ""
         bot_comment_reaction = ""
+        image_urls_for_llm = self._collect_image_urls_for_llm(images)
         try:
             bot_comment_result = await self._generate_bot_comment(
                 event,
                 content_for_memo,
+                image_urls=image_urls_for_llm,
                 memo_context=memo_context,
+                memo_id=memo_id,
             )
             logger.debug(
                 "mm bot comment generated: content=%s reaction=%s",
@@ -917,7 +1231,7 @@ class MyPlugin(Star):
 
         if bot_comment_text:
             try:
-                self.bot_memos_manager.commit_memo(
+                await self.bot_memos_manager.commit_memo(
                     memo_name=memo_id,
                     content=bot_comment_text,
                     visibility="PROTECTED",
@@ -927,7 +1241,7 @@ class MyPlugin(Star):
 
         if bot_comment_reaction:
             try:
-                self.bot_memos_manager.add_reaction(
+                await self.bot_memos_manager.add_reaction(
                     memo_name=memo_id,
                     reaction_type=bot_comment_reaction,
                 )

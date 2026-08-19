@@ -32,3 +32,6 @@ content:
 }
 其中，reaction 字段一个可选项，如果你觉得不需要添加 reaction，可以直接省略该字段。
 """
+
+
+related_memos_context_header = "以下是语义相关的历史日记，供参考（[相似度] 内容）："

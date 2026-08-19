@@ -42,39 +42,22 @@
             "bot_comment_model": {
                 "description": "用于bot评论的llm模型",
                 "type": "string"
-            }
-        }
-    },
-    "storage": {
-        "description": "对象存储配置(可选)",
-        "type": "object",
-        "items": {
-            "endpoint": {
-                "description": "对象存储连接地址",
-                "type": "string"
             },
-            "access_key": {
-                "description": "对象存储access_key",
-                "type": "string"
+            "related_memos_limit": {
+                "description": "Bot评论时检索相关日记的数量（基于memos语义搜索），0=禁用",
+                "hint": "默认3。需要memos服务端启用向量搜索(vector-enabled)，未启用时自动降级跳过",
+                "type": "int",
+                "default": 3
             },
-            "secret_key": {
-                "description": "对象存储secret_key",
-                "type": "string"
+            "debug_related_memos": {
+                "description": "调试：将语义检索到的相关日记以转发消息发送一份",
+                "hint": "开启后Bot评论前会把检索到的相关日记以合并转发消息发出来，方便调试语义搜索效果",
+                "type": "bool",
+                "default": false
             },
-            "bucket": {
-                "description": "对象存储bucket",
-                "type": "string"
-            },
-            "key_prefix": {
-                "description": "对象存储key前缀，可选",
-                "type": "string"
-            },
-            "region": {
-                "description": "对象存储region，可选，默认auto",
-                "type": "string"
-            },
-            "public_base_url": {
-                "description": "对象存储公网访问前缀，可选",
+            "image_caption_provider_id": {
+                "description": "图片转述模型ID（非多模态评论模型时用于理解相关日记图片）",
+                "hint": "当Bot评论模型不支持图片输入时，用此provider生成图片描述注入context。留空则跳过图片。需为支持图片输入的provider",
                 "type": "string"
             }
         }

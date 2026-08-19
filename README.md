@@ -7,7 +7,7 @@
 - **📝 日记记录** — 通过 `/m` 命令快速将内容写入 Memos，支持图文
 - **🏷️ AI 自动标签** — 接入 LLM 根据日记内容自动分析并生成情感/兴趣标签
 - **🤖 AI 评论互动** — Bot 账号自动对每条日记生成 AI 评论和表情反应 (Reaction)
-- **🖼️ 图片支持** — 支持图片随日记上传（S3 兼容对象存储 或 Memos 直接附件）
+- **🖼️ 图片支持** — 支持图片随日记上传（通过 Memos API 直接附件），多模态评论模型可直接理解图片
 - **💬 评论回复** — 引用之前的 `/m` 消息可在对应 Memo 下追加评论（不嵌套，同级铺展）
 - **📌 memo_id 回复** — 通过 `/mm memo_id 内容` 直接对指定笔记追加评论，无需引用消息
 - **📋 Memo ID 返回** — 写入 Memos 后返回 `memo_id`，便于上下文管理与引用
@@ -35,20 +35,10 @@
 | `tag_prompt` | `string` | 自定义标签生成提示词（可选，有内置默认模板） |
 | `bot_comment_persona_id` | `string` | Bot 评论使用的人格 ID（可选，需先在 AstrBot 中配置人格） |
 | `bot_comment_model` | `string` | 用于 Bot 评论的 LLM 模型 ID（可选，默认使用当前会话模型） |
+| `related_memos_limit` | `int` | Bot 评论时检索语义相关日记的数量（默认 `3`，`0` 禁用）。需 Memos 服务端启用向量搜索，未启用时自动降级 |
+| `debug_related_memos` | `bool` | 调试选项：将语义检索到的相关日记以合并转发消息发送一份（默认 `false`） |
+| `image_caption_provider_id` | `string` | 图片转述模型 ID（当 Bot 评论模型不支持多模态时，用此 provider 理解相关日记的图片附件，留空则跳过图片） |
 
-### `storage` — 对象存储配置（可选）
-
-配置 S3 兼容的对象存储（如 Cloudflare R2、MinIO 等）用于上传图片。若不配置，图片将通过 Memos API 直接以附件形式上传。
-
-| 参数 | 类型 | 说明 |
-|------|------|------|
-| `endpoint` | `string` | 对象存储端点地址 |
-| `access_key` | `string` | 访问密钥 |
-| `secret_key` | `string` | 秘密密钥 |
-| `bucket` | `string` | 存储桶名称 |
-| `region` | `string` | 地域（可选，默认 `auto`） |
-| `key_prefix` | `string` | 对象 key 前缀（可选） |
-| `public_base_url` | `string` | 公开访问的基础 URL（可选，若不填则使用 endpoint+bucket 拼接） |
 
 ## 使用方法
 
@@ -104,15 +94,15 @@
 ## 工作原理
 
 ```
-用户发送 /m xxx ──▶ AstrBot ──▶ Memos API（创建/评论 Memo）
+用户发送 /m xxx ──▶ AstrBot ──▶ Memos API（创建/评论 Memo + 附件上传）
                             │
-                            ├──▶ LLM（生成标签、Bot 评论）
+                            ├──▶ LLM（生成标签、Bot 评论、图片描述）
                             │
-                            └──▶ 对象存储（可选，上传图片后注入 Markdown）
+                            └──▶ 语义搜索（检索相关日记注入评论 context）
 ```
 
 - **记录关联**：插件的命令消息 ID 与 Memo ID 通过 AstrBot 的 KV 存储进行持久化关联，支持超期自动清理。
 - **Bot 双账号**：使用 `user_token` 完成用户侧操作（创建/评论 Memo），使用 `bot_token` 完成 Bot 侧操作（AI 评论、Reaction），相互独立。
-- **图片处理**：当配置了对象存储时，图片会上传到对象存储并转为 Markdown 图片链接嵌入内容；未配置时通过 Memos API 直接上传附件。
+- **图片处理**：图片通过 Memos API 直接上传附件。Bot 评论时自动检测评论模型是否支持多模态：支持则直接传图片，不支持则用配置的图片转述模型生成描述注入 context。
 
 本项目基于 [MIT 许可证](LICENSE) 开源。  
